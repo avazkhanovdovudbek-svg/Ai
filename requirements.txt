@@ -2,3 +2,7 @@ vk_api
 requests
 python-docx
 python-dotenv
+
+pyTelegramBotAPI
+requests
+Pillow
