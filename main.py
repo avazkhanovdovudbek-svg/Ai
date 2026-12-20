@@ -877,7 +877,10 @@ def process_user_message(m):
                     "Content-Type": "application/json"
                 }
 
-            gemini_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+            gemini_models = ["gemini-3.5-flash-lite",
+                             "gemini-3.0-pro"
+                            "gemini-helium"
+                            "gemini-4-carbon" ]
             
             for g_model in gemini_models:
                 try:
