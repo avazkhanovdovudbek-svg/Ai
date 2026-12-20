@@ -19,7 +19,7 @@ except ImportError:
 
 TOKEN = "9148486961:AAFe7f88khTY2yb4-ErKqlEK_KfhUNX-fSM"
 # Твой ключ Gemini (начинается на AQ)
-GEMINI_API_KEY = "AQ.Ab8RN6LtbWk1bigaAnYgt4pFqtn6p-9zWlMGakYCbZyNqHUNA"  # <-- ПРОВЕРЬ, ЧТО ЭТО ТВОЙ ПОЛНЫЙ КЛЮЧ
+GEMINI_API_KEY = "AQ.Ab8RN6LxVEGUZZ8w-bKnfzrlfaxh0KQppMnUILIGwHITa4mqqg"  # <-- ПРОВЕРЬ, ЧТО ЭТО ТВОЙ ПОЛНЫЙ КЛЮЧ
 
 bot = telebot.TeleBot(TOKEN)
 
@@ -877,7 +877,7 @@ def process_user_message(m):
                     "Content-Type": "application/json"
                 }
 
-            gemini_models = ["gemini-3.8-flash-lite", "gemini-3.6-flash"]
+            gemini_models = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
             
             for g_model in gemini_models:
                 try:
