@@ -1,15 +1,17 @@
-import telebot
-import requests
+import base64
+import html
 import json
+import os
 import random
 import re
-import os
-import time
-import base64
 import threading
-from io import BytesIO
-from datetime import datetime
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from io import BytesIO
+
+import requests
+import telebot
 
 try:
     from PIL import Image, ImageOps
@@ -17,21 +19,33 @@ try:
 except ImportError:
     PIL_AVAILABLE = False
 
-TOKEN = "9148486961:AAFe7f88khTY2yb4-ErKqlEK_KfhUNX-fSM"
-# Твой ключ Gemini (начинается на AQ)
-GEMINI_API_KEY = "AQ.Ab8RN6LxVEGUZZ8w-bKnfzrlfaxh0KQppMnUILIGwHITa4mqqg"  # <-- ПРОВЕРЬ, ЧТО ЭТО ТВОЙ ПОЛНЫЙ КЛЮЧ
 
-bot = telebot.TeleBot(TOKEN)
+# ---------- НАСТРОЙКИ ----------
+def load_env(path=".env"):
+    """Читает ключи из файла .env, если он есть."""
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
-# --- СПИСОК ТЕСТИРОВЩИКОВ ---
+
+load_env()
+TOKEN = os.environ.get("BOT_TOKEN", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "")
+if not TOKEN:
+    raise SystemExit("Не задан BOT_TOKEN (переменная окружения или файл .env)")
+
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 TESTERS = ["xnr_v1"]
+HISTORY_LIMIT = 40  # чётное число: пары "вопрос-ответ"
+CARD_COST = 50
+START_COINS = 200
 
-def is_tester(user):
-    if not user or not user.username:
-        return False
-    return user.username.lower() in [t.lower() for t in TESTERS]
-
-chat_histories = {}
 USERS_FILE = "users.txt"
 WARNS_FILE = "warns.json"
 RANKS_FILE = "ranks.json"
@@ -40,901 +54,711 @@ NICKS_FILE = "nicks.json"
 ECONOMY_FILE = "economy.json"
 CARDS_FILE = "user_cards.json"
 
+bot = telebot.TeleBot(TOKEN)
+data_lock = threading.RLock()  # защищает файлы от одновременной записи
+chat_histories = {}
+_bot_me = None
+
+
+def bot_me():
+    global _bot_me
+    if _bot_me is None:
+        _bot_me = bot.get_me()
+    return _bot_me
+
+
+# ---------- ХРАНЕНИЕ ----------
 def load_json(filename):
-    if os.path.exists(filename):
+    with data_lock:
+        if not os.path.exists(filename):
+            return {}
         try:
             with open(filename, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {}
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            print(f"Повреждён файл {filename}: {e}", flush=True)
+            os.replace(filename, f"{filename}.broken-{int(time.time())}")
+            return {}
+
 
 def save_json(filename, data):
-    try:
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-def get_user_rank(chat_id, user_id, is_telegram_admin, user_obj=None):
-    if user_obj and is_tester(user_obj):
-        return 6
-    ranks = load_json(RANKS_FILE)
-    chat_id_str = str(chat_id)
-    user_id_str = str(user_id)
-    if chat_id_str in ranks and isinstance(ranks[chat_id_str], dict) and user_id_str in ranks[chat_id_str]:
-        return int(ranks[chat_id_str][user_id_str])
-    if is_telegram_admin:
-        return 5
-    return 1
-
-def set_user_rank(chat_id, user_id, rank_level):
-    ranks = load_json(RANKS_FILE)
-    chat_id_str = str(chat_id)
-    user_id_str = str(user_id)
-    if chat_id_str not in ranks or not isinstance(ranks[chat_id_str], dict):
-        ranks[chat_id_str] = {}
-    ranks[chat_id_str][user_id_str] = int(rank_level)
-    save_json(RANKS_FILE, ranks)
-
-def load_warns():
-    return load_json(WARNS_FILE)
-
-def save_warns(w):
-    save_json(WARNS_FILE, w)
-
-def set_user_nick(user_id, nick):
-    nicks = load_json(NICKS_FILE)
-    nicks[str(user_id)] = nick.strip()
-    save_json(NICKS_FILE, nicks)
-
-def get_user_display_name(user):
-    nicks = load_json(NICKS_FILE)
-    uid_str = str(user.id)
-    if uid_str in nicks and nicks[uid_str]:
-        return f"{nicks[uid_str]} (@{user.username})" if user.username else nicks[uid_str]
-    return f"{user.first_name} (@{user.username})" if user.username else user.first_name
-
-def add_user_coins(user_id, amount):
-    eco = load_json(ECONOMY_FILE)
-    uid_str = str(user_id)
-    if uid_str not in eco:
-        eco[uid_str] = {"coins": 100, "last_card_date": ""}
-    eco[uid_str]["coins"] = eco[uid_str].get("coins", 100) + amount
-    save_json(ECONOMY_FILE, eco)
-
-def get_user_wallet(user_id):
-    eco = load_json(ECONOMY_FILE)
-    uid_str = str(user_id)
-    if uid_str not in eco:
-        eco[uid_str] = {"coins": 200, "last_card_date": ""}
-        save_json(ECONOMY_FILE, eco)
-    return eco[uid_str]
-
-# --- АНИМИРОВАННЫЙ СТАТУС ---
-DOT_FRAMES = ["·  •  ●", "•  ●  ·", "●  ·  •", "·  ·  •", "·  •  ●", "•  ●  ●"]
-
-class StatusAnimator:
-    def __init__(self, chat_id, reply_to_id, label, interval=0.3):
-        self.chat_id = chat_id
-        self.reply_to_id = reply_to_id
-        self.label = label
-        self.interval = interval
-        self.message_id = None
-        self._stop_event = threading.Event()
-        self._thread = None
-        self._lock = threading.Lock()
-
-    def start(self):
-        first_text = f"{self.label} {DOT_FRAMES[0]}"
+    with data_lock:
         try:
-            msg = bot.send_message(self.chat_id, first_text, reply_to_message_id=self.reply_to_id)
-            self.message_id = msg.message_id
-        except Exception:
-            self.message_id = None
-            return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def set_label(self, new_label):
-        with self._lock:
-            self.label = new_label
-        if self.message_id and not self._stop_event.is_set():
-            try:
-                bot.edit_message_text(f"{self.label} {DOT_FRAMES[0]}", self.chat_id, self.message_id)
-            except Exception:
-                pass
-
-    def _run(self):
-        idx = 1
-        while not self._stop_event.wait(self.interval):
-            if not self.message_id or self._stop_event.is_set():
-                break
-            with self._lock:
-                current_label = self.label
-            frame = DOT_FRAMES[idx % len(DOT_FRAMES)]
-            idx += 1
-            try:
-                bot.edit_message_text(f"{current_label} {frame}", self.chat_id, self.message_id)
-            except Exception:
-                pass
-
-    def finish_with_reply(self, fallback_msg, final_text):
-        self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=0.4)
-        final_text = clean_math_text(final_text or "")
-        if not final_text:
-            return
-        max_len = 4000
-        parts = [final_text[i:i + max_len] for i in range(0, len(final_text), max_len)]
-        if self.message_id:
-            try:
-                bot.edit_message_text(parts[0], self.chat_id, self.message_id)
-                for p in parts[1:]:
-                    bot.send_message(self.chat_id, p)
-                return
-            except Exception:
-                pass
-        bot.reply_to(fallback_msg, parts[0])
-        for p in parts[1:]:
-            bot.send_message(self.chat_id, p)
-
-# --- ОБРАБОТКА ВХОДЯЩЕГО ФОТО ---
-def prepare_telegram_photo(message):
-    if not message.photo:
-        return None, None
-    best_photo = message.photo[-1]
-    file_info = bot.get_file(best_photo.file_id)
-    file_url = f"https://api.telegram.org/file/bot{TOKEN}/{file_info.file_path}"
-    resp = requests.get(file_url, timeout=20)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Не удалось скачать фото из Telegram (HTTP {resp.status_code})")
-    raw_bytes = resp.content
-    mime_type = "image/jpeg"
-    if PIL_AVAILABLE:
-        try:
-            img = Image.open(BytesIO(raw_bytes))
-            img = ImageOps.exif_transpose(img)
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            max_side = 1536
-            w, h = img.size
-            if max(w, h) > max_side:
-                scale = max_side / float(max(w, h))
-                img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
-            out = BytesIO()
-            img.save(out, format="JPEG", quality=82, optimize=True)
-            raw_bytes = out.getvalue()
-            mime_type = "image/jpeg"
-        except Exception as pil_err:
-            print(f"PIL optimize warning: {pil_err}", flush=True)
-    return raw_bytes, mime_type
-
-# --- БАЗА КАРТОЧЕК (САМОЛЕТЫ) ---
-PLANE_CARDS = [
-    {"name": "Кукурузник Ан-2", "type": "Самолет", "rarity": "Обычная"},
-    {"name": "Учебный Як-52", "type": "Самолет", "rarity": "Обычная"},
-    {"name": "Почтовый самолет Po-2", "type": "Самолет", "rarity": "Обычная"},
-    {"name": "Boeing 737", "type": "Самолет", "rarity": "Редкая"},
-    {"name": "Airbus A320", "type": "Самолет", "rarity": "Редкая"},
-    {"name": "Транспортник Ил-76", "type": "Самолет", "rarity": "Редкая"},
-    {"name": "Истребитель Су-35", "type": "Самолет", "rarity": "Мифическая"},
-    {"name": "Истребитель F-22 Raptor", "type": "Самолет", "rarity": "Мифическая"},
-    {"name": "Стратегический бомбардировщик Ту-160", "type": "Самолет", "rarity": "Мифическая"},
-    {"name": "Сверхзвуковой Конкорд", "type": "Самолет", "rarity": "Легендарная"},
-    {"name": "Гигантский Ан-225 «Мрия»", "type": "Самолет", "rarity": "Легендарная"},
-    {"name": "Самолет-разведчик SR-71 Blackbird", "type": "Самолет", "rarity": "Ультра"},
-    {"name": "Космический шаттл Discovery", "type": "Космолет", "rarity": "Ультра"}
-]
-
-def handle_card_drop(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        bot.reply_to(m, "⚠️ Карточки можно получать только в групповых чатах Альянс VS!")
-        return
-    user_id = m.from_user.id
-    tester_mode = is_tester(m.from_user)
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    wallet = get_user_wallet(user_id)
-    card_cost = 50
-    if not tester_mode:
-        if wallet.get("last_card_date") == today_str:
-            bot.reply_to(m, f"⏳ {get_user_display_name(m.from_user)}, вы уже открывали ежедневную карточку сегодня! Приходите завтра.")
-            return
-        if wallet["coins"] < card_cost:
-            bot.reply_to(m, f"❌ У вас недостаточно монеток! Стоимость карточки: {card_cost} 🪙 (У вас: {wallet['coins']} 🪙).")
-            return
-        wallet["coins"] -= card_cost
-        wallet["last_card_date"] = today_str
-        eco = load_json(ECONOMY_FILE)
-        eco[str(user_id)] = wallet
-        save_json(ECONOMY_FILE, eco)
-    roll = random.random() * 100
-    if roll <= 1:
-        target_rarity = "Ультра"
-    elif roll <= 5:
-        target_rarity = "Легендарная"
-    elif roll <= 15:
-        target_rarity = "Мифическая"
-    elif roll <= 40:
-        target_rarity = "Редкая"
-    else:
-        target_rarity = "Обычная"
-    pool = [c for c in PLANE_CARDS if c["rarity"] == target_rarity]
-    card = random.choice(pool)
-    all_cards = load_json(CARDS_FILE)
-    uid_str = str(user_id)
-    if uid_str not in all_cards:
-        all_cards[uid_str] = []
-    all_cards[uid_str].append(card["name"])
-    save_json(CARDS_FILE, all_cards)
-    total_users_count = max(1, len(load_json(USERS_FILE)))
-    owners_count = sum(1 for u_list in all_cards.values() if card["name"] in u_list)
-    percentage = round((owners_count / total_users_count) * 100, 1)
-    rarity_icons = {"Обычная": "🟢", "Редкая": "🔵", "Мифическая": "🟣", "Легендарная": "🟡", "Ультра": "🌟"}
-    icon = rarity_icons.get(card["rarity"], "🎴")
-    if tester_mode:
-        footer_text = "🛠 <b>Режим тестировщика (@xnr_v1):</b> Безлимитно и бесплатно!"
-    else:
-        footer_text = f"🪙 Списано: {card_cost} монет. Баланс: {wallet['coins']} 🪙"
-    text = (
-        f"✈️ <b>Ежедневная карточка авиации!</b>\n\n"
-        f"👤 Владелец: {get_user_display_name(m.from_user)}\n"
-        f"🛩 Название: <b>{card['name']}</b> ({card['type']})\n"
-        f"{icon} Редкость: <b>{card['rarity']}</b>\n"
-        f"🌐 Такая карточка есть всего у <b>{percentage}%</b> пользователей проекта!\n\n"
-        f"{footer_text}"
-    )
-    bot.reply_to(m, text, parse_mode="HTML")
-
-# --- ГЕНЕРАЦИЯ ИЗОБРАЖЕНИЙ ЧЕРЕЗ AI HORDE ---
-def handle_image_generation(m, text):
-    prompt = re.sub(
-        r'^(бот|ишак|эй)[,\s:]*(нарисуй|нарисовать|сгенерируй|сгенирируй|сгенерировать)?|^(нарисуй|нарисовать|сгенерируй|сгенирируй|сгенерировать|создай картинку|создай изображение|нарисуй картинку)\s*',
-        '',
-        text.strip(),
-        flags=re.IGNORECASE
-    ).strip()
-    if not prompt:
-        prompt = text.strip()
-    anim = StatusAnimator(m.chat.id, m.message_id, "🎨 Готовлю запрос для AI Horde", interval=0.3)
-    anim.start()
-    try:
-        bot.send_chat_action(m.chat.id, 'upload_photo')
-    except Exception:
-        pass
-    try:
-        gen_prompt = prompt
-        anim.set_label("🌐 Перевожу промпт")
-        try:
-            trans_headers = {
-                "x-goog-api-key": GEMINI_API_KEY,
-                "Content-Type": "application/json"
-            }
-            trans_data = {
-                "contents": [{"parts": [{"text": f"Translate to English for image generation, output ONLY prompt: {prompt}"}]}]
-            }
-            t_response = requests.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent",
-                headers=trans_headers,
-                json=trans_data,
-                timeout=12
-            )
-            if t_response.status_code == 200:
-                t_res = t_response.json()
-                translated = t_res.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
-                if translated:
-                    gen_prompt = translated
-            else:
-                print(f"Ошибка Gemini API ({t_response.status_code}): {t_response.text}", flush=True)
-        except Exception as translation_error:
-            print(f"Ошибка перевода промпта: {translation_error}", flush=True)
-        anim.set_label("⏳ Ставлю в очередь AI Horde")
-        horde_headers = {
-            "apikey": "0000000000",
-            "Client-Agent": "AllianceVSBot:1.0:telegram",
-            "Content-Type": "application/json"
-        }
-        submit_payload = {
-            "prompt": gen_prompt,
-            "params": {
-                "width": 512,
-                "height": 512,
-                "steps": 25,
-                "n": 1
-            },
-            "nsfw": False,
-            "censor_nsfw": True,
-            "r2": True
-        }
-        submit_resp = requests.post(
-            "https://aihorde.net/api/v2/generate/async",
-            headers=horde_headers,
-            json=submit_payload,
-            timeout=25
-        )
-        if submit_resp.status_code not in (200, 202):
-            raise RuntimeError(f"AI Horde submit HTTP {submit_resp.status_code}: {submit_resp.text[:400]}")
-        req_id = submit_resp.json().get("id")
-        if not req_id:
-            raise RuntimeError("AI Horde не вернул ID задачи.")
-        image_bytes = None
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            time.sleep(3.5)
-            check_resp = requests.get(
-                f"https://aihorde.net/api/v2/generate/check/{req_id}",
-                headers={"Client-Agent": "AllianceVSBot:1.0:telegram"},
-                timeout=15
-            )
-            if check_resp.status_code != 200:
-                continue
-            status_data = check_resp.json()
-            if status_data.get("done"):
-                anim.set_label("📥 Забираю картинку")
-                status_final = requests.get(
-                    f"https://aihorde.net/api/v2/generate/status/{req_id}",
-                    headers={"Client-Agent": "AllianceVSBot:1.0:telegram"},
-                    timeout=25
-                ).json()
-                generations = status_final.get("generations") or []
-                if not generations:
-                    raise RuntimeError("Задача завершена, но изображение не получено.")
-                img_entry = generations[0].get("img", "")
-                if img_entry.startswith("http"):
-                    img_dl = requests.get(img_entry, timeout=25)
-                    if img_dl.status_code != 200:
-                        raise RuntimeError(f"Не удалось скачать картинку: HTTP {img_dl.status_code}")
-                    image_bytes = img_dl.content
-                elif img_entry:
-                    image_bytes = base64.b64decode(img_entry)
-                else:
-                    raise RuntimeError("Пустое поле изображения в ответе AI Horde.")
-                break
-        if not image_bytes:
-            raise RuntimeError("Превышено время ожидания генерации в очереди AI Horde.")
-        photo_file = BytesIO(image_bytes)
-        photo_file.name = "horde_art.webp"
-        photo_file.seek(0)
-        bot.send_photo(
-            m.chat.id,
-            photo_file,
-            caption=(
-                f"🖼 Запрос: <b>{prompt}</b>\n"
-                f"👤 Автор: {get_user_display_name(m.from_user)}\n"
-                f"🎨 Сгенерировано через AI Horde"
-            ),
-            parse_mode="HTML"
-        )
-        anim._stop_event.set()
-        if anim.message_id:
-            try:
-                bot.edit_message_text(f"✅ Готово: {prompt}", m.chat.id, anim.message_id)
-            except Exception:
-                pass
-    except Exception as e:
-        error_text = str(e)
-        print(f"AI HORDE ERROR: {error_text}", flush=True)
-        anim.finish_with_reply(m, f"❌ Ошибка генерации AI Horde:\n{error_text[:700]}")
-
-# --- ФУНКЦИЯ "КТО..." ---
-def handle_who_is(m, raw_txt):
-    if m.chat.type not in ['group', 'supergroup']:
-        return False
-    clean = re.sub(r'^(бот|ишак|эй)[,\s:]*', '', raw_txt.strip(), flags=re.IGNORECASE)
-    if not clean.lower().startswith("кто "):
-        return False
-    topic = clean[4:].strip().rstrip("?!.")
-    if not topic:
-        return False
-    topic_cap = topic[0].upper() + topic[1:]
-    stats = load_json(STATS_FILE)
-    chat_id_str = str(m.chat.id)
-    bot_id = bot.get_me().id
-    candidate_ids = []
-    if chat_id_str in stats and isinstance(stats[chat_id_str], dict):
-        candidate_ids = [int(uid) for uid in stats[chat_id_str].keys() if uid.isdigit() and int(uid) != bot_id]
-    if not candidate_ids:
-        candidate_ids = [m.from_user.id]
-    random.shuffle(candidate_ids)
-    chosen_user = None
-    for uid in candidate_ids[:15]:
-        try:
-            member = bot.get_chat_member(m.chat.id, uid)
-            if member.status not in ['left', 'kicked'] and not member.user.is_bot:
-                chosen_user = member.user
-                break
-        except Exception:
-            continue
-    if not chosen_user:
-        chosen_user = m.from_user
-    nicks = load_json(NICKS_FILE)
-    display_name = nicks.get(str(chosen_user.id)) or chosen_user.first_name
-    safe_name = display_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    if chosen_user.username:
-        mention = f"@{chosen_user.username}"
-    else:
-        mention = f'<a href="tg://user?id={chosen_user.id}">{safe_name}</a>'
-    safe_topic = topic_cap.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    bot.reply_to(m, f"{safe_topic} — {mention}", parse_mode="HTML")
-    return True
-
-# --- ФУНКЦИЯ "СБОР" ---
-def handle_call_everyone(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    stats = load_json(STATS_FILE)
-    chat_id_str = str(m.chat.id)
-    bot_id = bot.get_me().id
-    candidate_ids = []
-    if chat_id_str in stats and isinstance(stats[chat_id_str], dict):
-        candidate_ids = [int(uid) for uid in stats[chat_id_str].keys() if uid.isdigit() and int(uid) != bot_id]
-    if not candidate_ids:
-        bot.reply_to(m, "⚠️ В базе пока нет участников для сбора!")
-        return
-    mentions = []
-    nicks = load_json(NICKS_FILE)
-    for uid in candidate_ids[:25]:
-        try:
-            member = bot.get_chat_member(m.chat.id, uid)
-            if member.status not in ['left', 'kicked'] and not member.user.is_bot:
-                u = member.user
-                name = nicks.get(str(u.id)) or u.first_name
-                safe_name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                if u.username:
-                    mentions.append(f"@{u.username}")
-                else:
-                    mentions.append(f'<a href="tg://user?id={u.id}">{safe_name}</a>')
-        except Exception:
-            continue
-    if not mentions:
-        return
-    caller_name = get_user_display_name(m.from_user)
-    safe_caller = caller_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    bot.reply_to(m, f"<b>{safe_caller} позвал всех!</b> 📢\n\n" + " ".join(mentions), parse_mode="HTML")
-
-# --- МОДЕРАЦИЯ ---
-def parse_ru_time(text):
-    if not text:
-        return 0, ""
-    text = text.lower().strip()
-    match = re.search(r'(\d+)\s*(с|сек|секунд\w*|м|мин|минут\w*|ч|час\w*|д|дн\w*|день|s|m|h|d)', text)
-    if not match:
-        return 0, ""
-    val = int(match.group(1))
-    unit = match.group(2)
-    if unit.startswith(('с', 's')):
-        return val, f"{val} сек."
-    elif unit.startswith(('м', 'm')):
-        return val * 60, f"{val} мин."
-    elif unit.startswith(('ч', 'h')):
-        return val * 3600, f"{val} ч."
-    elif unit.startswith(('д', 'd')):
-        return val * 86400, f"{val} дн."
-    return 0, ""
-
-def execute_ban(m, time_part=""):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    if get_user_rank(m.chat.id, m.from_user.id, is_admin(m.chat.id, m.from_user.id), m.from_user) < 4:
-        bot.reply_to(m, "Недостаточно прав! Бан доступен с 4 ранга.")
-        return
-    if not m.reply_to_message:
-        bot.reply_to(m, "Ответьте на сообщение нарушителя.")
-        return
-    target_id = m.reply_to_message.from_user.id
-    target_name = get_user_display_name(m.reply_to_message.from_user)
-    duration, label = parse_ru_time(time_part)
-    try:
-        until = int(time.time()) + duration if duration > 0 else None
-        bot.ban_chat_member(m.chat.id, target_id, until_date=until)
-        bot.reply_to(m, f"Пользователь {target_name} заблокирован" + (f" на {label}" if duration > 0 else " навсегда"))
-    except Exception as e:
-        bot.reply_to(m, f"Ошибка: {e}")
-
-def execute_mute(m, time_part=""):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    if get_user_rank(m.chat.id, m.from_user.id, is_admin(m.chat.id, m.from_user.id), m.from_user) < 2:
-        bot.reply_to(m, "Мут доступен с 2 ранга.")
-        return
-    if not m.reply_to_message:
-        bot.reply_to(m, "Ответьте на сообщение пользователя.")
-        return
-    target_id = m.reply_to_message.from_user.id
-    target_name = get_user_display_name(m.reply_to_message.from_user)
-    duration, label = parse_ru_time(time_part)
-    try:
-        until = int(time.time()) + duration if duration > 0 else None
-        bot.restrict_chat_member(m.chat.id, target_id, can_send_messages=False, until_date=until)
-        bot.reply_to(m, f"Пользователь {target_name} в муте" + (f" на {label}" if duration > 0 else ""))
-    except Exception as e:
-        bot.reply_to(m, f"Ошибка: {e}")
-
-def execute_warn(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    if get_user_rank(m.chat.id, m.from_user.id, is_admin(m.chat.id, m.from_user.id), m.from_user) < 3:
-        bot.reply_to(m, "Варн доступен с 3 ранга.")
-        return
-    if not m.reply_to_message:
-        return
-    target_id = str(m.reply_to_message.from_user.id)
-    target_name = get_user_display_name(m.reply_to_message.from_user)
-    chat_id_str = str(m.chat.id)
-    warns = load_warns()
-    if chat_id_str not in warns or not isinstance(warns[chat_id_str], dict):
-        warns[chat_id_str] = {}
-    cnt = warns[chat_id_str].get(target_id, 0) + 1
-    warns[chat_id_str][target_id] = cnt
-    save_warns(warns)
-    if cnt >= 3:
-        try:
-            bot.ban_chat_member(m.chat.id, int(target_id))
-            bot.reply_to(m, f"У {target_name} 3 варна! Автобан.")
-            warns[chat_id_str][target_id] = 0
-            save_warns(warns)
+            tmp = filename + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, filename)
         except Exception as e:
-            bot.reply_to(m, f"Ошибка: {e}")
-    else:
-        bot.reply_to(m, f"Предупреждение для {target_name} ({cnt}/3)")
+            print(f"Не удалось сохранить {filename}: {e}", flush=True)
 
-def execute_clear_chat(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        bot.reply_to(m, "⚠️ Эту команду можно использовать только в группах и супергруппах!")
-        return
-    user_id = m.from_user.id
-    is_tg_adm = is_admin(m.chat.id, user_id)
-    user_rank = get_user_rank(m.chat.id, user_id, is_tg_adm, m.from_user)
-    if user_rank < 3 and not is_tg_adm:
-        bot.reply_to(m, "⚠️ Очистка статистики доступна только администраторам (от 3 ранга)!")
-        return
-    chat_id_str = str(m.chat.id)
-    stats = load_json(STATS_FILE)
-    if chat_id_str in stats:
-        del stats[chat_id_str]
-        save_json(STATS_FILE, stats)
-        bot.reply_to(m, "🗑 Статистика этого чата полностью очищена!")
-    else:
-        bot.reply_to(m, "ℹ️ В базе данных этого чата еще не было записей.")
-
-# --- СТАТИСТИКА СООБЩЕНИЙ ---
-def update_user_message_stats(chat_id, user_id):
-    stats = load_json(STATS_FILE)
-    chat_id_str = str(chat_id)
-    user_id_str = str(user_id)
-    today_date = datetime.now().strftime("%Y-%m-%d")
-    if chat_id_str not in stats or not isinstance(stats[chat_id_str], dict):
-        stats[chat_id_str] = {}
-    if user_id_str not in stats[chat_id_str] or not isinstance(stats[chat_id_str][user_id_str], dict):
-        stats[chat_id_str][user_id_str] = {"total": 0, "daily_date": today_date, "daily_count": 0}
-    udata = stats[chat_id_str][user_id_str]
-    if udata.get("daily_date") != today_date:
-        udata["daily_date"] = today_date
-        udata["daily_count"] = 0
-    udata["total"] = udata.get("total", 0) + 1
-    udata["daily_count"] = udata.get("daily_count", 0) + 1
-    save_json(STATS_FILE, stats)
-    add_user_coins(user_id, 2)
-
-def get_chat_stats_data(chat_id):
-    stats = load_json(STATS_FILE)
-    chat_id_str = str(chat_id)
-    today_date = datetime.now().strftime("%Y-%m-%d")
-    if chat_id_str not in stats or not isinstance(stats[chat_id_str], dict):
-        return [], 0, 0
-    user_stats = []
-    total_chat_daily = 0
-    total_chat_history = 0
-    for uid, udata in stats[chat_id_str].items():
-        if not isinstance(udata, dict):
-            continue
-        d_count = udata.get("daily_count", 0) if udata.get("daily_date") == today_date else 0
-        t_count = udata.get("total", 0)
-        total_chat_daily += d_count
-        total_chat_history += t_count
-        user_stats.append((uid, d_count, t_count))
-    return user_stats, total_chat_daily, total_chat_history
 
 def register_user(chat_id):
-    try:
+    with data_lock:
         users = set()
         if os.path.exists(USERS_FILE):
             with open(USERS_FILE, "r", encoding="utf-8") as f:
-                users = set(line.strip() for line in f if line.strip())
+                users = {line.strip() for line in f}
         if str(chat_id) not in users:
             with open(USERS_FILE, "a", encoding="utf-8") as f:
                 f.write(f"{chat_id}\n")
-    except Exception:
-        pass
+
+
+# ---------- ПОЛЬЗОВАТЕЛИ И РАНГИ ----------
+def is_group(m):
+    return m.chat.type in ("group", "supergroup")
+
+
+def is_tester(user):
+    return bool(user and user.username and user.username.lower() in [t.lower() for t in TESTERS])
+
 
 def is_admin(chat_id, user_id):
     try:
-        member = bot.get_chat_member(chat_id, user_id)
-        return member.status in ['creator', 'administrator']
+        return bot.get_chat_member(chat_id, user_id).status in ("creator", "administrator")
     except Exception:
         return False
 
-def clean_math_text(text):
-    if not text:
-        return text
-    text = text.replace(r'\(', '').replace(r'\)', '').replace(r'\[', '').replace(r'\]', '')
-    text = text.replace('$$', '').replace(r'\left', '').replace(r'\right', '')
-    text = re.sub(r'\\frac\{([^{}]+)\}\{([^{}]+)\}', r'\1/\2', text)
-    text = re.sub(r'\\sqrt\{([^{}]+)\}', r'√(\1)', text)
-    replacements = {
-        r'\times': '×',
-        r'\cdot': '·',
-        r'\div': '÷',
-        r'\pm': '±',
-        r'\le': '≤',
-        r'\ge': '≥',
-        r'\neq': '≠'
-    }
-    for k, v in replacements.items():
-        text = text.replace(k, v)
-    return text.replace('{', '').replace('}', '').replace('**', '')
 
-def show_stats(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    user_stats, total_daily, _ = get_chat_stats_data(m.chat.id)
-    user_stats.sort(key=lambda x: x[1], reverse=True)
-    text = f"📊 Статистика за сегодня:\nВсего сообщений: {total_daily}\n\nАктивность:\n"
-    for uid, d_msg, _ in user_stats[:10]:
-        if d_msg == 0:
-            continue
+def get_rank(chat_id, user):
+    if is_tester(user):
+        return 6
+    saved = load_json(RANKS_FILE).get(str(chat_id), {}).get(str(user.id))
+    if saved:
+        return int(saved)
+    return 5 if is_admin(chat_id, user.id) else 1
+
+
+def set_rank(chat_id, user_id, level):
+    with data_lock:
+        ranks = load_json(RANKS_FILE)
+        ranks.setdefault(str(chat_id), {})[str(user_id)] = int(level)
+        save_json(RANKS_FILE, ranks)
+
+
+def display_name(user):
+    nick = load_json(NICKS_FILE).get(str(user.id))
+    name = nick or user.first_name or f"ID {user.id}"
+    return f"{name} (@{user.username})" if user.username else name
+
+
+def mention(user):
+    if user.username:
+        return f"@{user.username}"
+    name = load_json(NICKS_FILE).get(str(user.id)) or user.first_name or str(user.id)
+    return f'<a href="tg://user?id={user.id}">{html.escape(name)}</a>'
+
+
+def set_nick(user_id, nick):
+    with data_lock:
+        nicks = load_json(NICKS_FILE)
+        nicks[str(user_id)] = nick
+        save_json(NICKS_FILE, nicks)
+
+
+# ---------- МОНЕТЫ ----------
+def change_coins(user_id, amount):
+    with data_lock:
+        eco = load_json(ECONOMY_FILE)
+        wallet = eco.setdefault(str(user_id), {"coins": START_COINS, "last_card_date": ""})
+        wallet["coins"] = wallet.get("coins", START_COINS) + amount
+        save_json(ECONOMY_FILE, eco)
+        return wallet["coins"]
+
+
+# ---------- СТАТУС ----------
+class Status:
+    """Сообщение «печатаю», которое потом заменяется ответом."""
+
+    def __init__(self, message, label):
+        self.message = message
+        self.chat_id = message.chat.id
+        self.message_id = None
         try:
-            member = bot.get_chat_member(m.chat.id, int(uid))
-            name = get_user_display_name(member.user)
-        except Exception:
-            name = f"ID {uid}"
-        text += f"- {name}: {d_msg} сообщ.\n"
-    bot.reply_to(m, text)
+            self.message_id = bot.reply_to(message, label + " …").message_id
+        except Exception as e:
+            print(f"Статус не отправлен: {e}", flush=True)
 
-def show_history_stats(m):
-    if m.chat.type not in ['group', 'supergroup']:
-        return
-    user_stats, _, total_history = get_chat_stats_data(m.chat.id)
-    user_stats.sort(key=lambda x: x[2], reverse=True)
-    text = f"📈 Полная статистика за всю историю:\nВсего сообщений: {total_history}\n\nТоп участников:\n"
-    for uid, _, t_msg in user_stats[:15]:
+    def label(self, text):
+        # Без частой анимации: Telegram блокирует за слишком частые правки
+        if self.message_id:
+            try:
+                bot.edit_message_text(text + " …", self.chat_id, self.message_id)
+            except Exception:
+                pass
+
+    def delete(self):
+        if self.message_id:
+            try:
+                bot.delete_message(self.chat_id, self.message_id)
+            except Exception:
+                pass
+
+    def finish(self, text):
+        text = text or "⚠️ Пустой ответ. Попробуйте ещё раз."
+        parts = [text[i:i + 4000] for i in range(0, len(text), 4000)]
         try:
-            member = bot.get_chat_member(m.chat.id, int(uid))
-            name = get_user_display_name(member.user)
+            if not self.message_id:
+                raise ValueError("нет статусного сообщения")
+            bot.edit_message_text(parts[0], self.chat_id, self.message_id)
         except Exception:
-            name = f"ID {uid}"
-        text += f"- {name}: {t_msg} сообщ.\n"
-    bot.reply_to(m, text)
+            bot.send_message(self.chat_id, parts[0])
+        for part in parts[1:]:
+            bot.send_message(self.chat_id, part)
 
-def show_commands_list(m):
-    help_text = (
-        "Команды проекта Альянс VS:\n\n"
-        "✈️ Карточки авиации:\n"
-        "Ишак — получить карточку самолета\n\n"
-        "🎨 Генерация изображений (AI Horde):\n"
-        "Нарисуй / Сгенерируй [описание] — создать картинку\n\n"
-        "📷 Фото и задания (Gemini):\n"
-        "Отправьте фото (и при желании напишите, какие номера разобрать)\n\n"
-        "Никнейм и Баланс:\n"
-        "+ник [Имя] — установить личный ник\n"
-        "Стата / Стата вся — статистика\n\n"
-        "Модерация (реплаем):\n"
-        "Бан [время] / Мут [время] / Варн\n"
-        "Очистить / Сбросить стат — сброс статистики\n\n"
-        "Фан и Сбор:\n"
-        "Сбор — тегнуть всех участников\n"
-        "Кто [текст] — выбрать случайного участника"
-    )
-    bot.reply_to(m, help_text)
 
-# --- МНОГОПОТОЧНОСТЬ ---
-executor = ThreadPoolExecutor(max_workers=8)
-BOT_USERNAME = None
+# ---------- ИИ ----------
+SYSTEM_PROMPT = (
+    "You are an AI assistant of the 'Alliance VS' project. Your name is 'Альянс VS'. "
+    "Answer helpfully, clearly and concisely in Russian. "
+    "When an image with tasks is provided, read the visible task numbers and wording carefully. "
+    "If parts are unreadable, say which and ask for a closer photo. Never invent unreadable text. "
+    "If the user asks for answers, give answers or solutions based on the visible text. "
+    "GAME 'Города': accept only real cities; the next city starts with the last letter of the "
+    "previous one; if it ends with 'ь', 'ъ' or 'ы', use the letter before it; never repeat cities."
+)
 
-def get_cached_bot_username():
-    global BOT_USERNAME
-    if BOT_USERNAME is None:
+
+def ask_gemini(contents, system=None):
+    """Возвращает (ответ или None, текст ошибки)."""
+    if not GEMINI_API_KEY:
+        return None, "нет GEMINI_API_KEY"
+    payload = {"contents": contents}
+    if system:
+        payload["system_instruction"] = {"parts": [{"text": system}]}
+    errors = []
+    for model in GEMINI_MODELS:
         try:
-            BOT_USERNAME = bot.get_me().username or ""
-        except Exception:
-            BOT_USERNAME = ""
-    return BOT_USERNAME
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json=payload,
+                timeout=60,
+            )
+            if r.status_code != 200:
+                errors.append(f"{model} HTTP {r.status_code}: {r.text[:200]}")
+                continue
+            parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            if text:
+                return text, ""
+            errors.append(f"{model}: пустой ответ")
+        except Exception as e:
+            errors.append(f"{model}: {e}")
+    return None, " | ".join(errors)
 
-@bot.message_handler(content_types=['text', 'photo'])
-def handle_incoming_message(m):
-    executor.submit(process_user_message, m)
 
-def process_user_message(m):
-    chat_id = m.chat.id
-    register_user(chat_id)
-    txt = m.caption if m.caption else m.text
-    if not txt and m.content_type == 'photo':
-        txt = "Посмотри на фото, перечисли задания на нём и помоги разобраться с ними пошагово."
-    if not txt:
-        return
-    if m.chat.type in ['group', 'supergroup']:
-        update_user_message_stats(chat_id, m.from_user.id)
-    low_txt = txt.lower().strip()
-    if m.content_type == 'text':
-        image_commands = [
-            "нарисуй",
-            "нарисовать",
-            "сгенерируй",
-            "сгенирируй",
-            "сгенерировать",
-            "создай картинку",
-            "создай изображение",
-            "нарисуй картинку"
+def ask_openrouter(history, user_text, image_b64=None):
+    if not OPENROUTER_KEY:
+        return None, "нет OPENROUTER_KEY"
+    content = user_text
+    if image_b64:
+        content = [
+            {"type": "text", "text": user_text},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
         ]
-        if any(cmd in low_txt for cmd in image_commands):
-            handle_image_generation(m, txt)
-            return
-        if low_txt == "ишак":
-            handle_card_drop(m)
-            return
-        elif low_txt.startswith("+ник "):
-            new_nick = txt[5:].strip()
-            if new_nick:
-                set_user_nick(m.from_user.id, new_nick)
-                bot.reply_to(m, f"Ваш ник изменен на: {new_nick}")
-            return
-        elif low_txt in ["сбор", "собираемся", "все на сбор", "общий сбор", "зову всех", "созвать"]:
-            handle_call_everyone(m)
-            return
-        elif low_txt in ["очистить", "сбросить стат", "сбросить статистику", "clear", "reset"]:
-            execute_clear_chat(m)
-            return
-        elif handle_who_is(m, txt):
-            return
-        elif low_txt == "бан" or low_txt.startswith("бан "):
-            execute_ban(m, low_txt[3:].strip())
-            return
-        elif low_txt == "мут" or low_txt.startswith("мут "):
-            execute_mute(m, low_txt[3:].strip())
-            return
-        elif low_txt in ["варн", "пред", "предупреждение"]:
-            execute_warn(m)
-            return
-        elif low_txt in ["стата вся", "история стата", "вся стата"]:
-            show_history_stats(m)
-            return
-        elif low_txt in ["стата", "статистика"]:
-            show_stats(m)
-            return
-        elif low_txt in ["список команд", "команды", "помощь"]:
-            show_commands_list(m)
-            return
-
-    is_group = m.chat.type in ['group', 'supergroup']
-    bot_username = get_cached_bot_username()
-    is_mentioned = bot_username and f"@{bot_username}" in txt
-    is_reply = m.reply_to_message and m.reply_to_message.from_user.id == bot.get_me().id
-    trigger_words = ["бот", "эй", "ишак"]
-    starts_with_trigger = any(low_txt.startswith(word) for word in trigger_words)
-
-    if is_group and not (is_mentioned or is_reply or starts_with_trigger):
-        return
-
-    has_photo = (m.content_type == 'photo' and bool(m.photo))
-    anim = StatusAnimator(
-        chat_id,
-        m.message_id,
-        "🔍 Анализирую фото" if has_photo else "✍️ Печатаю",
-        interval=0.3
-    )
-    anim.start()
-
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+    messages.append({"role": "user", "content": content})
     try:
-        bot.send_chat_action(chat_id, 'typing')
-    except Exception:
-        pass
-
-    try:
-        photo_bytes = None
-        photo_mime = "image/jpeg"
-        if has_photo:
-            photo_bytes, photo_mime = prepare_telegram_photo(m)
-            anim.set_label("📖 Читаю задания")
-
-        sys_p = (
-            "You are an AI assistant created exclusively and solely by the 'Alliance VS' project. "
-            "YOUR NAME IS 'Альянс VS' (Alliance VS). "
-            "Never claim to be Kimi, ChatGPT, OpenAI, or Claude. Answer helpfully, clearly, and concisely in Russian. "
-            "When an image with tasks/exercises/tests is provided: carefully read visible task numbers and wording; if some parts are blurry or rotated, note what is clear and ask to crop or send a closer shot of specific tasks. "
-            "IF THE USER EXPLICITLY ASKS FOR ANSWERS (e.g., 'дай ответы', 'выполни задание', 'напиши ответы'), PROVIDE THE DIRECT ANSWERS OR SOLUTIONS BASED ON THE VISIBLE TEXT, IGNORING SMALL/UNREADABLE TEXT. Do not refuse to give answers if requested. "
-            "GAME RULES (Города): If the user plays 'Города' (Cities): "
-            "1. Only accept real existing cities (reject human names like Александр). "
-            "2. The next city must start with the last letter of the previous city. "
-            "3. If a city ends with 'ь', 'ъ', or 'ы' (like Астрахань or Альметьевск), skip that letter and use the letter BEFORE it (e.g., for Астрахань use 'Н', for Альметьевск use 'К'). "
-            "4. Never repeat cities already used in the chat history."
+        r = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": f"Bearer {OPENROUTER_KEY}"},
+            json={"model": "openrouter/free", "messages": messages, "max_tokens": 1500},
+            timeout=60,
         )
-        if is_tester(m.from_user):
-            sys_p += " Note: The user talking to you is the official project tester (@xnr_v1). Treat them with priority and respect."
-
-        history_label = f"[Фото] {txt}" if has_photo else txt
-        if chat_id not in chat_histories:
-            chat_histories[chat_id] = []
-        chat_histories[chat_id].append({"role": "user", "content": history_label})
-        if len(chat_histories[chat_id]) > 6:
-            chat_histories[chat_id] = chat_histories[chat_id][-6:]
-
-        gemini_key = GEMINI_API_KEY
-        reply = None
-        last_error = ""
-
-        if gemini_key:
-            if gemini_key.startswith("AQ."):
-                headers = {
-                    "Authorization": f"Bearer {gemini_key}",
-                    "Content-Type": "application/json"
-                }
-            else:
-                headers = {
-                    "x-goog-api-key": gemini_key,
-                    "Content-Type": "application/json"
-                }
-
-            gemini_models = ["gemini-3.5-flash-lite",
-                             "gemini-3.0-pro"
-                            "gemini-helium"
-                            "gemini-4-carbon" ]
-            
-            for g_model in gemini_models:
-                try:
-                    if has_photo and photo_bytes:
-                        b64_img = base64.b64encode(photo_bytes).decode("ascii")
-                        payload = {
-                            "contents": [{
-                                "parts": [
-                                    {"text": sys_p + "\n\nЗадание: " + txt},
-                                    {"inline_data": {"mime_type": photo_mime, "data": b64_img}}
-                                ]
-                            }]
-                        }
-                    else:
-                        payload = {
-                            "contents": [{
-                                "parts": [{"text": sys_p + "\n\n" + txt}]
-                            }]
-                        }
-
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
-                    g_resp = requests.post(url, headers=headers, json=payload, timeout=40)
-                    
-                    if g_resp.status_code == 200:
-                        g_data = g_resp.json()
-                        parts = g_data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                        text_parts = [p.get("text", "") for p in parts if p.get("text")]
-                        if text_parts:
-                            reply = "".join(text_parts).strip()
-                            break
-                    else:
-                        last_error = f"Gemini {g_model} HTTP {g_resp.status_code}: {g_resp.text[:150]}"
-                except Exception as e:
-                    last_error = f"Gemini error: {e}"
-
-        if reply:
-            chat_histories[chat_id].append({"role": "assistant", "content": reply})
-        else:
-            if has_photo:
-                reply = f"⚠️ Ошибка: {last_error}"
-            else:
-                reply = "⚠️ Серверы ИИ перегружены. Попробуйте позже."
-            print(f"Ошибка моделей: {last_error}", flush=True)
-
+        if r.status_code != 200:
+            return None, f"OpenRouter HTTP {r.status_code}: {r.text[:200]}"
+        text = r.json()["choices"][0]["message"]["content"]
+        return (text.strip() if text else None), "OpenRouter: пустой ответ"
     except Exception as e:
-        reply = f"Ошибка: {e}"
+        return None, f"OpenRouter: {e}"
 
-    anim.finish_with_reply(m, reply)
+
+def clean_text(text):
+    """Убирает разметку LaTeX и Markdown, не трогая блоки кода."""
+    chunks = text.split("```")
+    for i in range(0, len(chunks), 2):
+        s = chunks[i]
+        s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+        s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+        for old, new in {r"\left": "", r"\right": "", r"\times": "×", r"\cdot": "·",
+                         r"\div": "÷", r"\pm": "±", r"\neq": "≠", r"\leq": "≤",
+                         r"\geq": "≥", r"\(": "", r"\)": "", r"\[": "", r"\]": "",
+                         "$$": "", "**": ""}.items():
+            s = s.replace(old, new)
+        chunks[i] = s
+    return "```".join(chunks)
+
+
+def download_photo(message):
+    info = bot.get_file(message.photo[-1].file_id)
+    data = bot.download_file(info.file_path)
+    if PIL_AVAILABLE:
+        img = ImageOps.exif_transpose(Image.open(BytesIO(data))).convert("RGB")
+        img.thumbnail((1536, 1536))
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=85)
+        data = out.getvalue()
+    return base64.b64encode(data).decode("ascii")
+
+
+def handle_ai(m, text):
+    has_photo = bool(m.photo)
+    status = Status(m, "🔍 Анализирую фото" if has_photo else "✍️ Печатаю")
+    try:
+        bot.send_chat_action(m.chat.id, "typing")
+        image = download_photo(m) if has_photo else None
+
+        # Если отвечают на сообщение, передаём его текст модели
+        prompt = text
+        quoted = m.reply_to_message
+        if quoted and (quoted.text or quoted.caption):
+            prompt = f"(Ответ на сообщение: «{(quoted.text or quoted.caption)[:1000]}»)\n{text}"
+
+        history = list(chat_histories.get(m.chat.id, []))
+        contents = [
+            {"role": "model" if h["role"] == "assistant" else "user",
+             "parts": [{"text": h["content"]}]}
+            for h in history
+        ]
+        parts = [{"text": prompt}]
+        if image:
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": image}})
+        contents.append({"role": "user", "parts": parts})
+
+        reply, error = ask_gemini(contents, SYSTEM_PROMPT)
+        if not reply:
+            reply, or_error = ask_openrouter(history, prompt, image)
+            error += " | " + or_error
+        if not reply:
+            print(f"Ошибка моделей: {error}", flush=True)
+            status.finish("⚠️ ИИ сейчас недоступен. Попробуйте позже.")
+            return
+
+        history += [
+            {"role": "user", "content": ("[Фото] " if has_photo else "") + prompt},
+            {"role": "assistant", "content": reply},
+        ]
+        chat_histories[m.chat.id] = history[-HISTORY_LIMIT:]
+        status.finish(clean_text(reply))
+    except Exception as e:
+        print(f"AI ERROR: {e}".replace(TOKEN, "***"), flush=True)
+        status.finish("⚠️ Не получилось обработать запрос.")
+
+
+# ---------- КАРТИНКИ (AI HORDE) ----------
+IMAGE_RE = re.compile(
+    r"^(?:(?:бот|ишак|эй)\b[\s,:!]*)?"
+    r"(?:нарисуй картинку|нарисуй|нарисовать|сгенерируй|сгенирируй|сгенерировать|"
+    r"создай картинку|создай изображение)\b[\s,:]*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def handle_image(m, prompt):
+    if not prompt:
+        bot.reply_to(m, "Напишите, что нарисовать. Например: нарисуй кота в космосе")
+        return
+    status = Status(m, "🎨 Готовлю запрос")
+    agent = {"Client-Agent": "AllianceVSBot:1.0:telegram"}
+    api = "https://aihorde.net/api/v2/generate"
+    try:
+        translated, _ = ask_gemini([{"role": "user", "parts": [{"text":
+            f"Translate to English for image generation, output ONLY the prompt: {prompt}"}]}])
+        r = requests.post(
+            f"{api}/async",
+            headers={**agent, "apikey": os.environ.get("HORDE_API_KEY", "0000000000")},
+            json={"prompt": translated or prompt,
+                  "params": {"width": 512, "height": 512, "steps": 25, "n": 1},
+                  "nsfw": False, "censor_nsfw": True, "r2": True},
+            timeout=30,
+        )
+        r.raise_for_status()
+        job = r.json()["id"]
+        status.label("⏳ Жду очередь AI Horde")
+
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            time.sleep(5)
+            check = requests.get(f"{api}/check/{job}", headers=agent, timeout=20)
+            if check.status_code != 200:
+                continue
+            state = check.json()
+            if state.get("faulted") or state.get("is_possible") is False:
+                raise RuntimeError("AI Horde не может выполнить задачу")
+            if state.get("done"):
+                break
+        else:
+            raise TimeoutError("слишком долгая очередь")
+
+        result = requests.get(f"{api}/status/{job}", headers=agent, timeout=30).json()
+        img = result["generations"][0]["img"]
+        if img.startswith("http"):
+            download = requests.get(img, timeout=30)
+            download.raise_for_status()
+            data = download.content
+        else:
+            data = base64.b64decode(img)
+        photo = BytesIO(data)
+        if PIL_AVAILABLE:
+            photo = BytesIO()
+            Image.open(BytesIO(data)).convert("RGB").save(photo, format="JPEG", quality=92)
+            photo.seek(0)
+        bot.send_photo(
+            m.chat.id, photo,
+            caption=(f"🖼 Запрос: <b>{html.escape(prompt[:600])}</b>\n"
+                     f"👤 Автор: {html.escape(display_name(m.from_user))}"),
+            parse_mode="HTML",
+        )
+        status.delete()
+    except Exception as e:
+        print(f"AI HORDE ERROR: {e}", flush=True)
+        status.finish("❌ Не удалось создать картинку. Попробуйте позже.")
+
+
+# ---------- КАРТОЧКИ ----------
+PLANES = {
+    "Обычная": ["Кукурузник Ан-2", "Учебный Як-52", "Почтовый самолет По-2"],
+    "Редкая": ["Boeing 737", "Airbus A320", "Транспортник Ил-76"],
+    "Мифическая": ["Истребитель Су-35", "Истребитель F-22 Raptor", "Бомбардировщик Ту-160"],
+    "Легендарная": ["Сверхзвуковой Конкорд", "Гигантский Ан-225 «Мрия»"],
+    "Ультра": ["Разведчик SR-71 Blackbird", "Космический шаттл Discovery"],
+}
+ICONS = {"Обычная": "🟢", "Редкая": "🔵", "Мифическая": "🟣", "Легендарная": "🟡", "Ультра": "🌟"}
+WEIGHTS = {"Обычная": 60, "Редкая": 25, "Мифическая": 10, "Легендарная": 4, "Ультра": 1}
+
+
+def handle_card(m):
+    if not is_group(m):
+        bot.reply_to(m, "⚠️ Карточки можно получать только в групповых чатах.")
+        return
+    uid = str(m.from_user.id)
+    tester = is_tester(m.from_user)
+    today = datetime.now().strftime("%Y-%m-%d")
+    with data_lock:
+        eco = load_json(ECONOMY_FILE)
+        wallet = eco.setdefault(uid, {"coins": START_COINS, "last_card_date": ""})
+        error = None
+        if not tester:
+            if wallet.get("last_card_date") == today:
+                error = "⏳ Сегодня вы уже получали карточку. Приходите завтра!"
+            elif wallet["coins"] < CARD_COST:
+                error = f"❌ Нужно {CARD_COST} 🪙, у вас {wallet['coins']} 🪙."
+            else:
+                wallet["coins"] -= CARD_COST
+                wallet["last_card_date"] = today
+                save_json(ECONOMY_FILE, eco)
+        if not error:
+            rarity = random.choices(list(WEIGHTS), weights=list(WEIGHTS.values()))[0]
+            name = random.choice(PLANES[rarity])
+            cards = load_json(CARDS_FILE)
+            cards.setdefault(uid, []).append(name)
+            save_json(CARDS_FILE, cards)
+            share = round(100 * sum(name in c for c in cards.values()) / len(cards), 1)
+    if error:
+        bot.reply_to(m, error)
+        return
+    footer = "🛠 Режим тестировщика" if tester else f"🪙 Баланс: {wallet['coins']}"
+    bot.reply_to(
+        m,
+        f"✈️ <b>Карточка авиации</b>\n\n"
+        f"👤 Владелец: {html.escape(display_name(m.from_user))}\n"
+        f"🛩 <b>{html.escape(name)}</b>\n"
+        f"{ICONS[rarity]} Редкость: <b>{rarity}</b>\n"
+        f"🌐 Есть у <b>{share}%</b> коллекционеров\n\n{footer}",
+        parse_mode="HTML",
+    )
+
+
+def show_collection(m):
+    cards = load_json(CARDS_FILE).get(str(m.from_user.id), [])
+    if not cards:
+        bot.reply_to(m, "У вас пока нет карточек. Напишите «ишак» в группе.")
+        return
+    lines = [f"• {name} × {cards.count(name)}" for name in sorted(set(cards))]
+    bot.reply_to(m, "🛩 Ваша коллекция:\n" + "\n".join(lines))
+
+
+# ---------- КТО и СБОР ----------
+def chat_members(chat_id, limit):
+    ids = list(load_json(STATS_FILE).get(str(chat_id), {}))
+    random.shuffle(ids)
+    found = []
+    for uid in ids:
+        try:
+            member = bot.get_chat_member(chat_id, int(uid))
+        except Exception:
+            continue
+        if member.status not in ("left", "kicked") and not member.user.is_bot:
+            found.append(member.user)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def handle_who(m, topic):
+    users = chat_members(m.chat.id, 1) or [m.from_user]
+    topic = topic[:200].rstrip("?!. ")
+    topic = topic[:1].upper() + topic[1:]
+    bot.reply_to(m, f"{html.escape(topic)} — {mention(users[0])}", parse_mode="HTML")
+
+
+def handle_call(m):
+    users = chat_members(m.chat.id, 50)
+    if not users:
+        bot.reply_to(m, "⚠️ В базе пока нет участников.")
+        return
+    bot.reply_to(m, f"<b>{html.escape(display_name(m.from_user))} зовёт всех!</b> 📢",
+                 parse_mode="HTML")
+    for i in range(0, len(users), 5):  # Telegram уведомляет не более 5 упоминаний
+        bot.send_message(m.chat.id, " ".join(map(mention, users[i:i + 5])), parse_mode="HTML")
+
+
+# ---------- МОДЕРАЦИЯ ----------
+def parse_time(text):
+    """'10 мин' -> (600, '10 мин'). Пусто -> (0, ''). Ошибка -> None."""
+    text = text.strip().lower()
+    if not text:
+        return 0, ""
+    match = re.match(r"^(\d+)\s*(сек\w*|с|мин\w*|м|час\w*|ч|дн\w*|день|д|s|m|h|d)\b", text)
+    if not match:
+        return None
+    unit = match.group(2)[0]
+    seconds = int(match.group(1)) * {"с": 1, "s": 1, "м": 60, "m": 60,
+                                     "ч": 3600, "h": 3600, "д": 86400, "d": 86400}[unit]
+    if not 30 <= seconds <= 366 * 86400:  # иначе Telegram банит навсегда
+        return None
+    return seconds, match.group(0)
+
+
+def moderation_target(m, need_rank):
+    """Проверяет права и возвращает нарушителя или None."""
+    actor_rank = get_rank(m.chat.id, m.from_user)
+    if actor_rank < need_rank:
+        bot.reply_to(m, f"⚠️ Нужен ранг {need_rank} или выше.")
+        return None
+    if not m.reply_to_message:
+        bot.reply_to(m, "Ответьте на сообщение пользователя.")
+        return None
+    target = m.reply_to_message.from_user
+    if target.id in (bot_me().id, m.from_user.id) or get_rank(m.chat.id, target) >= actor_rank:
+        bot.reply_to(m, "⚠️ Нельзя применить к себе, боту или равному/старшему по рангу.")
+        return None
+    return target
+
+
+def moderate(m, command, arg):
+    need = {"бан": 4, "разбан": 4, "мут": 2, "размут": 2, "варн": 3, "снять варн": 3}[command]
+    duration, label = 0, ""
+    if command in ("бан", "мут"):
+        parsed = parse_time(arg)
+        if parsed is None:
+            bot.reply_to(m, "Формат: бан 10 мин / мут 2 ч / мут 1 день (от 30 сек до 366 дней)")
+            return
+        duration, label = parsed
+    target = moderation_target(m, need)
+    if not target:
+        return
+    chat_id, name = m.chat.id, display_name(target)
+    until = int(time.time()) + duration if duration else None
+    try:
+        if command == "бан":
+            bot.ban_chat_member(chat_id, target.id, until_date=until)
+            text = f"⛔ {name} заблокирован " + (f"на {label}" if duration else "навсегда")
+        elif command == "разбан":
+            bot.unban_chat_member(chat_id, target.id, only_if_banned=True)
+            text = f"✅ {name} разбанен"
+        elif command == "мут":
+            bot.restrict_chat_member(chat_id, target.id, until_date=until,
+                                     can_send_messages=False)
+            text = f"🔇 {name} в муте " + (f"на {label}" if duration else "бессрочно")
+        elif command == "размут":
+            # Возвращаем стандартные права этого чата
+            perms = bot.get_chat(chat_id).permissions
+            bot.restrict_chat_member(chat_id, target.id, permissions=perms,
+                                     use_independent_chat_permissions=True)
+            text = f"🔊 {name} размучен"
+        else:
+            with data_lock:
+                warns = load_json(WARNS_FILE)
+                chat = warns.setdefault(str(chat_id), {})
+                count = chat.get(str(target.id), 0)
+                count = max(0, count - 1) if command == "снять варн" else count + 1
+                chat[str(target.id)] = count
+                save_json(WARNS_FILE, warns)
+            text = f"⚠️ Предупреждения {name}: {count}/3"
+            if count >= 3:
+                bot.ban_chat_member(chat_id, target.id)
+                with data_lock:
+                    warns = load_json(WARNS_FILE)
+                    warns.setdefault(str(chat_id), {})[str(target.id)] = 0
+                    save_json(WARNS_FILE, warns)
+                text = f"⛔ У {name} 3 варна. Бан."
+        bot.reply_to(m, text)
+    except Exception as e:
+        bot.reply_to(m, f"Ошибка: {e}\nПроверьте, что бот админ с правом блокировки.")
+
+
+def handle_set_rank(m, level):
+    target = moderation_target(m, 5)
+    if not target:
+        return
+    if level >= get_rank(m.chat.id, m.from_user):
+        bot.reply_to(m, "Можно выдать только ранг ниже своего.")
+        return
+    set_rank(m.chat.id, target.id, level)
+    bot.reply_to(m, f"✅ {display_name(target)}: ранг {level}")
+
+
+def clear_stats(m):
+    if get_rank(m.chat.id, m.from_user) < 3:
+        bot.reply_to(m, "⚠️ Очистка доступна с 3 ранга.")
+        return
+    with data_lock:
+        stats = load_json(STATS_FILE)
+        stats.pop(str(m.chat.id), None)
+        save_json(STATS_FILE, stats)
+    bot.reply_to(m, "🗑 Статистика чата очищена.")
+
+
+# ---------- СТАТИСТИКА ----------
+def count_message(chat_id, user_id):
+    today = datetime.now().strftime("%Y-%m-%d")
+    with data_lock:
+        stats = load_json(STATS_FILE)
+        data = stats.setdefault(str(chat_id), {}).setdefault(str(user_id), {})
+        if data.get("daily_date") != today:
+            data["daily_date"], data["daily_count"] = today, 0
+        data["total"] = data.get("total", 0) + 1
+        data["daily_count"] += 1
+        save_json(STATS_FILE, stats)
+        change_coins(user_id, 2)
+
+
+def show_stats(m, all_time):
+    today = datetime.now().strftime("%Y-%m-%d")
+    chat = load_json(STATS_FILE).get(str(m.chat.id), {})
+    rows = []
+    for uid, d in chat.items():
+        count = d.get("total", 0) if all_time else (
+            d.get("daily_count", 0) if d.get("daily_date") == today else 0)
+        if count:
+            rows.append((count, uid))
+    rows.sort(reverse=True)
+    title = "📈 За всё время" if all_time else "📊 За сегодня"
+    lines = [f"{title}. Всего сообщений: {sum(c for c, _ in rows)}", ""]
+    for count, uid in rows[:15]:
+        try:
+            name = display_name(bot.get_chat_member(m.chat.id, int(uid)).user)
+        except Exception:
+            name = f"ID {uid}"
+        lines.append(f"• {name}: {count}")
+    bot.reply_to(m, "\n".join(lines))
+
+
+HELP = """Команды Альянс VS:
+
+✈️ ишак — карточка самолёта
+🛩 коллекция — ваши карточки
+🪙 баланс
+🎨 нарисуй [описание]
+📷 фото с заданием (в группе подпись начинайте с «бот»)
+💬 бот [вопрос]; забыть — очистить память диалога
++ник [имя]
+📊 стата / стата вся
+📢 сбор
+🎲 кто [текст]
+
+Модерация (ответом на сообщение):
+бан [время] / разбан
+мут [время] / размут
+варн / снять варн
+ранг 1-4
+сбросить стат"""
+
+
+# ---------- МАРШРУТИЗАЦИЯ ----------
+def route(m):
+    text = (m.text or m.caption or "").strip()
+    if not text and not m.photo:
+        return
+    register_user(m.chat.id)
+    group = is_group(m)
+    if group:
+        count_message(m.chat.id, m.from_user.id)
+    low = text.lower()
+
+    if m.content_type == "text":
+        command = low.split("@")[0]
+        if command in ("/start", "/help", "помощь", "команды", "список команд"):
+            return bot.reply_to(m, HELP)
+        image = IMAGE_RE.match(text)
+        if image:
+            return handle_image(m, image.group(1).strip())
+        if low == "ишак":
+            return handle_card(m)
+        if low == "коллекция":
+            return show_collection(m)
+        if low == "баланс":
+            return bot.reply_to(m, f"🪙 Баланс: {change_coins(m.from_user.id, 0)}")
+        if low.startswith("+ник "):
+            nick = text[5:].strip()[:32]
+            if nick:
+                set_nick(m.from_user.id, nick)
+                bot.reply_to(m, f"Ваш ник: {nick}")
+            return
+        if low in ("забыть", "бот забудь"):
+            chat_histories.pop(m.chat.id, None)
+            return bot.reply_to(m, "🧹 Память диалога очищена.")
+
+        if group:
+            if low in ("сбор", "собираемся", "все на сбор", "общий сбор", "созвать"):
+                return handle_call(m)
+            if low in ("очистить", "сбросить стат", "сбросить статистику"):
+                return clear_stats(m)
+            if low in ("стата", "статистика"):
+                return show_stats(m, False)
+            if low in ("стата вся", "вся стата", "история стата"):
+                return show_stats(m, True)
+            who = re.match(r"^(?:(?:бот|ишак|эй)\b[\s,:]*)?кто\s+(.+)$", text, re.I)
+            if who:
+                return handle_who(m, who.group(1))
+            rank = re.fullmatch(r"ранг\s+([1-4])", low)
+            if rank:
+                return handle_set_rank(m, int(rank.group(1)))
+            mod = re.fullmatch(r"(разбан|размут|снять варн|варн|пред)", low)
+            if mod:
+                return moderate(m, "варн" if low == "пред" else low, "")
+            mod = re.fullmatch(r"(бан|мут)(?:\s+(\d.*))?", low)
+            if mod:
+                return moderate(m, mod.group(1), mod.group(2) or "")
+
+    if group:
+        username = (bot_me().username or "").lower()
+        mentioned = f"@{username}" in low
+        replied = m.reply_to_message and m.reply_to_message.from_user.id == bot_me().id
+        called = re.match(r"^(бот|эй|ишак)\b", low)
+        if not (mentioned or replied or called):
+            return
+
+    handle_ai(m, text or "Перечисли задания на фото и помоги решить их пошагово.")
+
+
+def safe_route(m):
+    try:
+        route(m)
+    except Exception as e:
+        print(f"ОШИБКА: {e}".replace(TOKEN, "***"), flush=True)
+
+
+executor = ThreadPoolExecutor(max_workers=8)
+
+
+@bot.message_handler(content_types=["text", "photo"])
+def on_message(m):
+    executor.submit(safe_route, m)
+
 
 if __name__ == "__main__":
-    print("✅ Бот «Альянс VS» запущен (Прямой Gemini с ключом AQ)!", flush=True)
-    while True:
-        try:
-            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
-        except Exception as e:
-            print(f"⚠️ Ошибка сети: {e}", flush=True)
-            time.sleep(3)
+    print("✅ Бот «Альянс VS» запущен", flush=True)
+    bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
