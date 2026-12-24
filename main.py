@@ -41,7 +41,11 @@ OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "")
 if not TOKEN:
     raise SystemExit("Не задан BOT_TOKEN (переменная окружения или файл .env)")
 
-GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+# модель и глубина размышлений: меньше думает — быстрее отвечает
+GEMINI_MODELS = [("gemini-3.5-flash-lite", "minimal"), ("gemini-3.8-flash", "low")]
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
+CONTEXT_LINES = 80  # сколько последних сообщений группы отправлять модели
 TESTERS = ["xnr_v1"]
 HISTORY_LIMIT = 40  # чётное число: пары "вопрос-ответ" (личка)
 LOG_LIMIT = 500     # сколько последних сообщений группы помнить
@@ -313,13 +317,16 @@ def ask_gemini(contents, system=None):
     if system:
         payload["system_instruction"] = {"parts": [{"text": system}]}
     errors = []
-    for model in GEMINI_MODELS:
+    has_image = any("inline_data" in p for c in contents for p in c["parts"])
+    # для фото с заданиями сначала более сильная модель
+    for model, level in (GEMINI_MODELS[::-1] if has_image else GEMINI_MODELS):
+        payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": level}}
         try:
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json=payload,
-                timeout=60,
+                timeout=45 if has_image else 20,
             )
             if r.status_code != 200:
                 errors.append(f"{model} HTTP {r.status_code}: {r.text[:200]}")
@@ -350,7 +357,7 @@ def ask_openrouter(history, user_text, image_b64=None):
             "https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": f"Bearer {OPENROUTER_KEY}"},
             json={"model": "openrouter/free", "messages": messages, "max_tokens": 1500},
-            timeout=60,
+            timeout=30,
         )
         if r.status_code != 200:
             return None, f"OpenRouter HTTP {r.status_code}: {r.text[:200]}"
@@ -386,7 +393,7 @@ def handle_ai(m, text):
             prompt = f"(Ответ на сообщение: «{(quoted.text or quoted.caption)[:1000]}»)\n{text}"
 
         if is_group(m):
-            log = load_json(LOG_FILE).get(str(m.chat.id), [])
+            log = load_json(LOG_FILE).get(str(m.chat.id), [])[-CONTEXT_LINES:]
             history = [
                 {"role": "user", "content": "Лог чата:\n" + "\n".join(log)},
                 {"role": "assistant", "content": "Прочитал."},
@@ -435,50 +442,77 @@ IMAGE_RE = re.compile(
 )
 
 
+def draw_cloudflare(prompt):
+    """Быстрая генерация (FLUX schnell). None, если не вышло."""
+    if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+        return None
+    try:
+        r = requests.post(
+            f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+            "/ai/run/@cf/black-forest-labs/flux-1-schnell",
+            headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+            json={"prompt": prompt[:2000], "steps": 4},
+            timeout=40,
+        )
+        r.raise_for_status()
+        return base64.b64decode(r.json()["result"]["image"])
+    except Exception as e:
+        print(f"CLOUDFLARE ERROR: {e}", flush=True)
+        return None
+
+
+def draw_horde(prompt, status):
+    """Запасной бесплатный вариант, но с очередью."""
+    agent = {"Client-Agent": "AllianceVSBot:1.0:telegram"}
+    api = "https://aihorde.net/api/v2/generate"
+    r = requests.post(
+        f"{api}/async",
+        headers={**agent, "apikey": os.environ.get("HORDE_API_KEY", "0000000000")},
+        json={"prompt": prompt,
+              "params": {"width": 512, "height": 512, "steps": 25, "n": 1},
+              "nsfw": False, "censor_nsfw": True, "r2": True},
+        timeout=30,
+    )
+    r.raise_for_status()
+    job = r.json()["id"]
+    status.label("⏳ Жду очередь AI Horde")
+
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        time.sleep(5)
+        check = requests.get(f"{api}/check/{job}", headers=agent, timeout=20)
+        if check.status_code != 200:
+            continue
+        state = check.json()
+        if state.get("faulted") or state.get("is_possible") is False:
+            raise RuntimeError("AI Horde не может выполнить задачу")
+        if state.get("done"):
+            break
+    else:
+        raise TimeoutError("слишком долгая очередь")
+
+    result = requests.get(f"{api}/status/{job}", headers=agent, timeout=30).json()
+    img = result["generations"][0]["img"]
+    if img.startswith("http"):
+        download = requests.get(img, timeout=30)
+        download.raise_for_status()
+        data = download.content
+    else:
+        data = base64.b64decode(img)
+    return data
+
+
 def handle_image(m, prompt):
     if not prompt:
         bot.reply_to(m, "А что рисовать-то? Например: нарисуй кота в космосе")
         return
     status = Status(m, "🎨 Готовлю запрос")
-    agent = {"Client-Agent": "AllianceVSBot:1.0:telegram"}
-    api = "https://aihorde.net/api/v2/generate"
     try:
         translated, _ = ask_gemini([{"role": "user", "parts": [{"text":
             f"Translate to English for image generation, output ONLY the prompt: {prompt}"}]}])
-        r = requests.post(
-            f"{api}/async",
-            headers={**agent, "apikey": os.environ.get("HORDE_API_KEY", "0000000000")},
-            json={"prompt": translated or prompt,
-                  "params": {"width": 512, "height": 512, "steps": 25, "n": 1},
-                  "nsfw": False, "censor_nsfw": True, "r2": True},
-            timeout=30,
-        )
-        r.raise_for_status()
-        job = r.json()["id"]
-        status.label("⏳ Жду очередь AI Horde")
-
-        deadline = time.time() + 180
-        while time.time() < deadline:
-            time.sleep(5)
-            check = requests.get(f"{api}/check/{job}", headers=agent, timeout=20)
-            if check.status_code != 200:
-                continue
-            state = check.json()
-            if state.get("faulted") or state.get("is_possible") is False:
-                raise RuntimeError("AI Horde не может выполнить задачу")
-            if state.get("done"):
-                break
-        else:
-            raise TimeoutError("слишком долгая очередь")
-
-        result = requests.get(f"{api}/status/{job}", headers=agent, timeout=30).json()
-        img = result["generations"][0]["img"]
-        if img.startswith("http"):
-            download = requests.get(img, timeout=30)
-            download.raise_for_status()
-            data = download.content
-        else:
-            data = base64.b64decode(img)
+        english = translated or prompt
+        status.label("🎨 Рисую")
+        data = draw_cloudflare(english) or draw_horde(english, status)
         photo = BytesIO(data)
         if PIL_AVAILABLE:
             photo = BytesIO()
