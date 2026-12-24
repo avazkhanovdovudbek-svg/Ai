@@ -321,14 +321,17 @@ def ask_gemini(contents, system=None):
     # для фото с заданиями сначала более сильная модель
     for model, level in (GEMINI_MODELS[::-1] if has_image else GEMINI_MODELS):
         payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": level}}
+        started = time.time()
         try:
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json=payload,
-                timeout=45 if has_image else 20,
+                timeout=45 if has_image else 12,
             )
+            print(f"{model}: HTTP {r.status_code} за {time.time() - started:.1f} с", flush=True)
             if r.status_code != 200:
+                print(r.text[:200], flush=True)
                 errors.append(f"{model} HTTP {r.status_code}: {r.text[:200]}")
                 continue
             parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -337,6 +340,7 @@ def ask_gemini(contents, system=None):
                 return text, ""
             errors.append(f"{model}: пустой ответ")
         except Exception as e:
+            print(f"{model}: {type(e).__name__} за {time.time() - started:.1f} с", flush=True)
             errors.append(f"{model}: {e}")
     return None, " | ".join(errors)
 
