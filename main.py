@@ -263,6 +263,32 @@ class Status:
         except Exception as e:
             print(f"Статус не отправлен: {e}", flush=True)
 
+    PHRASES = ["✍️ Печатаю", "😼 Не ной, скоро отвечу", "🐢 Терпи", "🐴 Ишак шевелит копытами"]
+    DOTS = ["●∙∙", "∙●∙", "∙∙●", "∙●∙"]  # «прыгающая» точка
+
+    def animate(self):
+        """Меняет фразы и точки, пока готовится ответ."""
+        self._stop = threading.Event()
+
+        def run():
+            for i in range(20):  # не бесконечно, чтобы не упереться в лимиты
+                if self._stop.wait(2) or not self.message_id:
+                    return
+                try:
+                    bot.edit_message_text(
+                        f"{self.PHRASES[i // 3 % len(self.PHRASES)]} {self.DOTS[i % 4]}",
+                        self.chat_id, self.message_id)
+                except Exception:
+                    return
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        if getattr(self, "_stop", None):
+            self._stop.set()
+            self._thread.join(timeout=10)  # чтобы анимация не затёрла ответ
+
     def label(self, text):
         # Без частой анимации: Telegram блокирует за слишком частые правки
         if self.message_id:
@@ -279,6 +305,7 @@ class Status:
                 pass
 
     def finish(self, text):
+        self.stop()
         text = text or "⚠️ Пусто. Спроси ещё раз."
         for i, part in enumerate(split_text(text)):
             try:
@@ -386,6 +413,7 @@ def download_photo(message):
 def handle_ai(m, text):
     has_photo = bool(m.photo)
     status = Status(m, "🔍 Разглядываю твоё фото" if has_photo else "✍️ Печатаю")
+    status.animate()
     try:
         bot.send_chat_action(m.chat.id, "typing")
         image = download_photo(m) if has_photo else None
@@ -811,6 +839,40 @@ HELP = """Команды Ишака:
 сбросить стат"""
 
 
+# ---------- ПРИВЕТСТВИЯ ----------
+GREETING_RE = re.compile(
+    r"^(?:(?:бот|ишак|эй)[\s,!]+)?"
+    r"(?:привет\w*|прив|ку|хай|здаров\w*|здравствуй\w*|салам)"
+    r"(?:[\s,]+(?:бот|ишак))?[\s!.)]*$")
+CATS = ["😺", "😸", "😻", "🐱"]  # одиночный смайлик Telegram показывает крупным и анимированным
+
+
+STICKERS_FILE = "stickers.json"
+STICKER_ADMINS = ["xv1_n", "xnr_v1"]  # кто может менять стикерпак
+
+
+def set_stickers(m, text):
+    if (m.from_user.username or "").lower() not in STICKER_ADMINS:
+        return bot.reply_to(m, "Не тебе решать, какие тут котики.")
+    name = text.split()[-1].rstrip("/").split("/")[-1]
+    try:
+        pack = bot.get_sticker_set(name)
+    except Exception:
+        return bot.reply_to(m, "Не нашёл такой пак. Пришли ссылку вида t.me/addstickers/Название")
+    save_json(STICKERS_FILE, {"ids": [st.file_id for st in pack.stickers]})
+    bot.reply_to(m, f"✅ Котики загружены: {len(pack.stickers)} шт.")
+
+
+def greet(m):
+    ids = load_json(STICKERS_FILE).get("ids")
+    if ids:
+        try:
+            return bot.send_sticker(m.chat.id, random.choice(ids), reply_to_message_id=m.message_id)
+        except Exception as e:
+            print(f"Стикер не отправлен: {e}", flush=True)
+    bot.reply_to(m, random.choice(CATS))
+
+
 # ---------- МАРШРУТИЗАЦИЯ ----------
 def route(m):
     # Свои же инлайн-сообщения пропускаем
@@ -841,6 +903,8 @@ def route(m):
             return show_collection(m)
         if low == "баланс":
             return bot.reply_to(m, f"🪙 Баланс: {change_coins(m.from_user.id, 0)}")
+        if low.startswith("+котики "):
+            return set_stickers(m, text)
         if low.startswith("+ник "):
             nick = text[5:].strip()[:32]
             if nick:
@@ -874,13 +938,20 @@ def route(m):
             if mod:
                 return moderate(m, mod.group(1), mod.group(2) or "")
 
+    greeting = m.content_type == "text" and GREETING_RE.match(
+        low.replace("@" + (bot_me().username or "").lower(), "").strip())
+
     if group:
         username = (bot_me().username or "").lower()
         mentioned = f"@{username}" in low
         replied = m.reply_to_message and m.reply_to_message.from_user.id == bot_me().id
         called = re.match(r"^(бот|эй|ишак)\b", low)
-        if not (mentioned or replied or called):
+        addressed = greeting and re.search(r"\b(бот|ишак)\b", low)
+        if not (mentioned or replied or called or addressed):
             return
+
+    if greeting:
+        return greet(m)
 
     handle_ai(m, text or "Перечисли задания на фото и помоги решить их пошагово.")
 
