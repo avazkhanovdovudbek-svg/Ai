@@ -570,7 +570,10 @@ def handle_image(m, prompt):
     status = Status(m, "🎨 Готовлю запрос")
     try:
         translated, _ = ask_gemini([{"role": "user", "parts": [{"text":
-            f"Translate to English for image generation, output ONLY the prompt: {prompt}"}]}])
+            "Write an English image generation prompt for the request below. Keep exactly what was "
+            "asked and add nothing extra. If it is a real product or object, name the exact model "
+            "and describe its distinctive visual features. Output ONLY the prompt.\n"
+            f"Request: {prompt}"}]}])
         english = translated or prompt
         status.label("🎨 Рисую")
         data = draw_cloudflare(english) or draw_horde(english, status)
@@ -592,6 +595,46 @@ def handle_image(m, prompt):
     except Exception as e:
         print(f"AI HORDE ERROR: {e}", flush=True)
         status.finish("❌ Не удалось создать картинку. Попробуй позже.")
+
+
+# ---------- НАСТОЯЩИЕ ФОТО (Wikimedia Commons) ----------
+FIND_RE = re.compile(
+    r"^(?:(?:бот|ишак|эй)\b[\s,:!]*)?(?:найди|покажи)\s+(?:фото|фотку|фотографию)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL)
+
+
+def handle_find(m, query):
+    status = Status(m, "🔎 Ищу настоящее фото")
+    headers = {"User-Agent": "IshakTelegramBot/1.0"}
+    try:
+        english, _ = ask_gemini([{"role": "user", "parts": [{"text":
+            "Turn this into a short English image search query (for products use the full "
+            f"official model name). Output ONLY the query: {query}"}]}])
+        r = requests.get("https://commons.wikimedia.org/w/api.php", headers=headers, timeout=20,
+                         params={"action": "query", "format": "json", "generator": "search",
+                                 "gsrsearch": f"filetype:bitmap {english or query}",
+                                 "gsrnamespace": 6, "gsrlimit": 3, "prop": "imageinfo",
+                                 "iiprop": "url", "iiurlwidth": 1280})
+        r.raise_for_status()
+        pages = sorted(r.json().get("query", {}).get("pages", {}).values(),
+                       key=lambda p: p.get("index", 0))
+        sent_any = False
+        for page in pages:
+            info = page["imageinfo"][0]
+            img = requests.get(info.get("thumburl") or info["url"], headers=headers, timeout=30)
+            if img.status_code != 200:
+                continue
+            sent = bot.send_photo(m.chat.id, BytesIO(img.content),
+                                  caption=f"Источник: {info['descriptionurl']}")
+            last_photos[m.chat.id] = sent.photo[-1].file_id
+            sent_any = True
+        if sent_any:
+            status.delete()
+        else:
+            status.finish("Не нашёл такого фото. Напиши название точнее.")
+    except Exception as e:
+        print(f"FIND ERROR: {e}", flush=True)
+        status.finish("⚠️ Поиск фото не сработал.")
 
 
 # ---------- КАРТОЧКИ ----------
@@ -855,6 +898,7 @@ HELP = """Команды Ишака:
 🛩 коллекция — ваши карточки
 🪙 баланс
 🎨 нарисуй [описание]
+🔎 найди фото [что] — настоящие снимки
 📷 фото с заданием (в группе подпись начинайте с «бот»)
 🎧 голосовое (в группе ответьте на него «бот»)
 💬 бот [вопрос]; забыть — очистить память
@@ -929,6 +973,9 @@ def route(m):
         command = low.split("@")[0]
         if command in ("/start", "/help", "помощь", "команды", "список команд"):
             return bot.reply_to(m, HELP)
+        find = FIND_RE.match(text)
+        if find:
+            return handle_find(m, find.group(1).strip())
         image = IMAGE_RE.match(text)
         if image:
             return handle_image(m, image.group(1).strip())
