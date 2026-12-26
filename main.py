@@ -347,7 +347,10 @@ def ask_gemini(contents, system=None):
     has_image = any(p.get("inline_data", {}).get("mime_type", "").startswith("image")
                     for c in contents for p in c["parts"])
     # для фото с заданиями сначала более сильная модель
-    for model, level in (GEMINI_MODELS[::-1] if has_image else GEMINI_MODELS):
+    # сильная модель идёт первой только для фото с заданиями
+    last_text = " ".join(p.get("text", "") for p in contents[-1]["parts"]).lower()
+    hard = has_image and re.search(r"задани|задач|реши|пример|уравнени", last_text)
+    for model, level in (GEMINI_MODELS[::-1] if hard else GEMINI_MODELS):
         payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": level}}
         started = time.time()
         try:
@@ -355,7 +358,7 @@ def ask_gemini(contents, system=None):
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json=payload,
-                timeout=45 if has_image else 12,
+                timeout=45 if hard else 20 if has_image else 12,
             )
             print(f"{model}: HTTP {r.status_code} за {time.time() - started:.1f} с", flush=True)
             if r.status_code != 200:
