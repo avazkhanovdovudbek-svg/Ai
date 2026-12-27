@@ -7,3 +7,4 @@ pyTelegramBotAPI
 requests
 Pillow
 gTTS
+edge-tts
