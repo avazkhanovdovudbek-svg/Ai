@@ -8,3 +8,4 @@ requests
 Pillow
 gTTS
 edge-tts
+lameenc
