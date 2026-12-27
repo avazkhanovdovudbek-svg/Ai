@@ -512,22 +512,27 @@ IMAGE_RE = re.compile(
 
 
 def draw_cloudflare(prompt):
-    """Быстрая генерация (FLUX schnell). None, если не вышло."""
+    """FLUX.2 klein 4B, запасной вариант FLUX schnell. None, если не вышло."""
     if not (CF_ACCOUNT_ID and CF_API_TOKEN):
         return None
-    try:
-        r = requests.post(
-            f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
-            "/ai/run/@cf/black-forest-labs/flux-1-schnell",
-            headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
-            json={"prompt": prompt[:2000], "steps": 4},
-            timeout=40,
-        )
-        r.raise_for_status()
-        return base64.b64decode(r.json()["result"]["image"])
-    except Exception as e:
-        print(f"CLOUDFLARE ERROR: {e}", flush=True)
-        return None
+    base = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/"
+    headers = {"Authorization": f"Bearer {CF_API_TOKEN}"}
+    text = prompt[:2000]
+    attempts = [
+        ("flux-2-klein-4b", {"files": {"prompt": (None, text), "width": (None, "1024"),
+                                       "height": (None, "1024")}}),
+        ("flux-1-schnell", {"json": {"prompt": text, "steps": 4}}),
+    ]
+    for model, body in attempts:
+        try:
+            r = requests.post(base + model, headers=headers, timeout=60, **body)
+            if r.status_code != 200:
+                print(f"{model}: HTTP {r.status_code} {r.text[:200]}", flush=True)
+                continue
+            return base64.b64decode(r.json()["result"]["image"])
+        except Exception as e:
+            print(f"{model}: {type(e).__name__}", flush=True)
+    return None
 
 
 def draw_horde(prompt, status):
