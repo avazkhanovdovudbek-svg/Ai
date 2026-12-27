@@ -1007,6 +1007,32 @@ def from_command(text):
     return text
 
 
+ASK = {  # команды, после которых бот спрашивает продолжение
+    "voice": ("🗣 Что сказать голосом?", "скажи голосом {}"),
+    "draw": ("🎨 Что нарисовать?", "нарисуй {}"),
+    "find": ("🔎 Какое фото найти?", "найди фото {}"),
+}
+waiting = {}  # (чат, юзер) -> (шаблон, до какого времени ждём)
+
+
+def ask_or_continue(m, text):
+    """Возвращает готовый текст или None, если задали уточняющий вопрос."""
+    key = (m.chat.id, m.from_user.id)
+    match = re.fullmatch(r"/(\w+)(?:@(\w+))?", text)
+    if match and match[1].lower() in ASK and (
+            not match[2] or match[2].lower() == (bot_me().username or "").lower()):
+        question, template = ASK[match[1].lower()]
+        waiting[key] = (template, time.time() + 120)
+        bot.reply_to(m, question, reply_markup=types.ForceReply(selective=True))
+        return None
+    pending_command = waiting.pop(key, None)
+    if text.startswith("/"):
+        return from_command(text)
+    if pending_command and time.time() < pending_command[1]:
+        return pending_command[0].format(text)
+    return text
+
+
 def set_menu():
     try:
         bot.set_my_commands([types.BotCommand(c, title) for c, title, _, _ in MENU])
@@ -1024,8 +1050,10 @@ def route(m):
         return
     if m.photo:
         last_photos[m.chat.id] = m.photo[-1].file_id
-    if m.content_type == "text" and text.startswith("/"):
-        text = from_command(text)
+    if m.content_type == "text":
+        text = ask_or_continue(m, text)
+        if text is None:
+            return
     register_user(m.chat.id)
     group = is_group(m)
     low = text.lower()
