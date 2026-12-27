@@ -4,6 +4,8 @@ import json
 import os
 import random
 import re
+import secrets
+import string
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -511,6 +513,9 @@ IMAGE_RE = re.compile(
 )
 
 
+drawn_by = threading.local()  # какая модель нарисовала в этом потоке
+
+
 def draw_cloudflare(prompt):
     """FLUX.2 klein 4B, запасной вариант FLUX schnell. None, если не вышло."""
     if not (CF_ACCOUNT_ID and CF_API_TOKEN):
@@ -529,7 +534,10 @@ def draw_cloudflare(prompt):
             if r.status_code != 200:
                 print(f"{model}: HTTP {r.status_code} {r.text[:200]}", flush=True)
                 continue
-            return base64.b64decode(r.json()["result"]["image"])
+            data = base64.b64decode(r.json()["result"]["image"])
+            drawn_by.model = model
+            print(f"Нарисовала модель {model}", flush=True)
+            return data
         except Exception as e:
             print(f"{model}: {type(e).__name__}", flush=True)
     return None
@@ -589,6 +597,7 @@ def handle_image(m, prompt):
             f"Request: {prompt}"}]}])
         english = translated or prompt
         status.label("🎨 Рисую")
+        drawn_by.model = "AI Horde"
         data = draw_cloudflare(english) or draw_horde(english, status)
         photo = BytesIO(data)
         if PIL_AVAILABLE:
@@ -598,7 +607,8 @@ def handle_image(m, prompt):
         sent = bot.send_photo(
             m.chat.id, photo,
             caption=(f"🖼 Запрос: <b>{html.escape(prompt[:600])}</b>\n"
-                     f"👤 Автор: {html.escape(display_name(m.from_user))}"),
+                     f"👤 Автор: {html.escape(display_name(m.from_user))}\n"
+                     f"🤖 Модель: {drawn_by.model}"),
             parse_mode="HTML",
         )
         last_photos[m.chat.id] = sent.photo[-1].file_id
@@ -935,6 +945,7 @@ HELP = """Команды Ишака:
 🤝 обмен [мой] на [твой] (ответом)
 🎁 бонус; топ богачей
 📏 правила / +правила [текст]
+✨ сгенерируй — ещё 24 команды
 🗣 скажи голосом [вопрос] / озвучь (ответом)
 🎙 голоса / голос 3"""
 
@@ -973,6 +984,69 @@ def greet(m):
     bot.reply_to(m, random.choice(CATS))
 
 
+# ---------- СГЕНЕРИРУЙ ----------
+GEN_IMAGES = {  # слово: (что подставить рисовальщику, тема по умолчанию)
+    "аватарку": ("круглая аватарка для Telegram, крупный план: {}", "милый котик"),
+    "обои": ("красивые обои для телефона: {}", "ночной город в неоне"),
+    "стикер": ("мультяшный стикер с белой обводкой на белом фоне: {}", "весёлый ослик"),
+    "логотип": ("простой плоский логотип без текста: {}", "крылья и самолёт"),
+    "мем": ("смешная мемная картинка без текста: {}", "удивлённый кот"),
+    "аниме": ("рисунок в стиле аниме: {}", "девушка под сакурой"),
+    "арт": ("детализированный цифровой арт: {}", "дракон над горами"),
+    "пиксель": ("пиксель-арт 16 бит: {}", "рыцарь и замок"),
+    "комикс": ("рисунок в стиле комикса: {}", "кот-супергерой"),
+    "фотореализм": ("реалистичная фотография: {}", "озеро на рассвете"),
+    "раскраску": ("чёрно-белая раскраска с чёткими контурами: {}", "динозавр"),
+    "открытку": ("праздничная открытка без текста: {}", "Новый год и ёлка"),
+}
+GEN_TEXTS = {  # слово: задание нейросети
+    "анекдот": "Расскажи новый смешной анекдот. Тема: {}",
+    "стих": "Напиши свой короткий стих. Тема: {}",
+    "рэп": "Напиши свой куплет рэпа. Тема: {}",
+    "историю": "Придумай короткую историю. Тема: {}",
+    "тост": "Придумай тост. Повод: {}",
+    "поздравление": "Напиши поздравление. Кому и с чем: {}",
+    "ник": "Придумай 10 крутых ников. Стиль: {}",
+    "название": "Придумай 10 названий. Для чего: {}",
+    "статус": "Придумай 7 статусов для Telegram. Настроение: {}",
+    "загадку": "Загадай загадку и ответ не говори, пока не спросят. Тема: {}",
+    "идею": "Предложи 5 интересных идей. Для чего: {}",
+}
+GEN_RE = re.compile(
+    r"^(?:(?:бот|ишак|эй)\b[\s,:!]*)?(?:сгенерируй|сгенирируй)\s+(\w+)[\s,:]*(.*)$",
+    re.IGNORECASE | re.DOTALL)
+GEN_HELP = ("✨ Напиши «сгенерируй» и слово из списка, можно добавить тему.\n\n"
+            "🖼 " + ", ".join(GEN_IMAGES) + "\n\n"
+            "📝 " + ", ".join(GEN_TEXTS) + ", пароль\n\n"
+            "Пример: сгенерируй аватарку волк в очках")
+
+
+def generate(m, text):
+    """True, если это команда из списка «сгенерируй»."""
+    if text.lower() in ("сгенерируй", "генераторы"):
+        bot.reply_to(m, GEN_HELP)
+        return True
+    match = GEN_RE.match(text)
+    if not match:
+        return False
+    word, topic = match[1].lower(), match[2].strip()
+    if word in GEN_IMAGES:
+        template, default = GEN_IMAGES[word]
+        handle_image(m, template.format(topic or default))
+    elif word in GEN_TEXTS:
+        handle_ai(m, GEN_TEXTS[word].format(topic or "на твой выбор"))
+    elif word == "пароль":
+        if is_group(m):
+            bot.reply_to(m, "Пароль в общий чат? Напиши мне в личку.")
+        else:
+            alphabet = string.ascii_letters + string.digits + "!@#$%&*?"
+            password = "".join(secrets.choice(alphabet) for _ in range(16))
+            bot.reply_to(m, f"🔐 <code>{html.escape(password)}</code>", parse_mode="HTML")
+    else:
+        return False  # всё остальное просто рисуем
+    return True
+
+
 # ---------- МЕНЮ КОМАНД ----------
 MENU = [  # команда, подпись в меню, во что превращается ({} — текст после команды)
     ("voice", "🗣 Ответить голосом", "скажи голосом {}", "расскажи смешной анекдот"),
@@ -980,6 +1054,7 @@ MENU = [  # команда, подпись в меню, во что превра
     ("draw", "🎨 Нарисовать", "нарисуй {}", ""),
     ("find", "🔎 Найти фото", "найди фото {}", "милый котик"),
     ("voices", "🎙 Выбрать голос", "голоса", ""),
+    ("gen", "✨ Сгенерируй (список)", "сгенерируй {}", ""),
     ("card", "✈️ Карточка самолёта", "ишак", ""),
     ("collection", "🛩 Моя коллекция", "коллекция", ""),
     ("bonus", "🎁 Ежедневный бонус", "бонус", ""),
@@ -1073,6 +1148,8 @@ def route(m):
 
     if m.content_type == "text":
         if extras(m, text, low):
+            return
+        if generate(m, text):
             return
         command = low.split("@")[0]
         if command in ("/start", "/help", "помощь", "команды", "список команд"):
