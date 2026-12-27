@@ -930,7 +930,8 @@ HELP = """Команды Ишака:
 🤝 обмен [мой] на [твой] (ответом)
 🎁 бонус; топ богачей
 📏 правила / +правила [текст]
-🗣 скажи голосом [вопрос] / озвучь (ответом)"""
+🗣 скажи голосом [вопрос] / озвучь (ответом)
+🎙 голоса / голос 3"""
 
 
 # ---------- ПРИВЕТСТВИЯ ----------
@@ -1333,8 +1334,8 @@ VOICE_PITCH = "+0Hz"          # выше: "+30Hz", ниже (грубее): "-20
 VOICE_RATE = "+0%"            # быстрее: "+20%", медленнее: "-20%"
 
 
-def make_voice(text):
-    """Нейроголос edge-tts; если не вышло, обычный gTTS."""
+def backup_voice(text):
+    """Запасные голоса: edge-tts, потом gTTS."""
     try:
         import asyncio
         import edge_tts
@@ -1356,18 +1357,89 @@ def make_voice(text):
         gTTS(text, lang="ru").write_to_fp(audio)
         audio.seek(0)
         return audio
+# живые голоса Gemini: номер -> (голос, название, манера речи)
+VOICES = {
+    "1": ("Puck", "бодрый парень", "lively, cheeky, casual chat with a friend"),
+    "2": ("Fenrir", "бешеный", "very excited, fast, emotional"),
+    "3": ("Algenib", "хриплый мужик", "rough, sarcastic, confident"),
+    "4": ("Charon", "диктор", "clear, confident, expressive"),
+    "5": ("Zubenelgenubi", "свой пацан", "relaxed street talk, playful, not sleepy"),
+    "6": ("Leda", "девушка", "young, energetic, teasing"),
+    "7": ("Laomedeia", "весёлая девушка", "cheerful, giggly, fast"),
+    "8": ("Gacrux", "взрослая тётя", "expressive, strict, sarcastic"),
+}
+CHAT_VOICES_FILE = "chat_voices.json"
+TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+
+
+def gemini_voice(text, chat_id):
+    """WAV от Gemini или None."""
+    voice, _, style = VOICES.get(load_json(CHAT_VOICES_FILE).get(str(chat_id), "1"), VOICES["1"])
+    for model in TTS_MODELS:
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={"contents": [{"role": "user", "parts": [
+                          {"text": text, "speech_metadata": {"style": style}}]}],
+                      "generationConfig": {"responseModalities": ["AUDIO"],
+                                           "speechConfig": {"voiceConfig": {"voice": voice}}}},
+                timeout=40)
+            if r.status_code != 200:
+                print(f"{model}: HTTP {r.status_code} {r.text[:200]}", flush=True)
+                continue
+            return base64.b64decode(
+                r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
+        except Exception as e:
+            print(f"{model}: {type(e).__name__}", flush=True)
+    return None
+
+
+def send_speech(m, text):
+    wav = gemini_voice(text, m.chat.id)
+    if not wav:
+        return bot.send_voice(m.chat.id, backup_voice(text), reply_to_message_id=m.message_id)
+    try:
+        import wave
+        import lameenc
+        with wave.open(BytesIO(wav)) as w:
+            rate, pcm = w.getframerate(), w.readframes(w.getnframes())
+        encoder = lameenc.Encoder()
+        encoder.set_bit_rate(64)
+        encoder.set_in_sample_rate(rate)
+        encoder.set_channels(1)
+        mp3 = encoder.encode(pcm) + encoder.flush()
+        bot.send_voice(m.chat.id, BytesIO(bytes(mp3)), reply_to_message_id=m.message_id)
+    except ImportError:
+        print("Нет lameenc: отправляю файлом", flush=True)
+        audio = BytesIO(wav)
+        audio.name = "ishak.wav"
+        bot.send_audio(m.chat.id, audio, reply_to_message_id=m.message_id)
+
+
+def choose_voice(m, number):
+    if number not in VOICES:
+        lines = [f"{n}. {title}" for n, (_, title, _) in VOICES.items()]
+        return bot.reply_to(m, "🎙 Голоса:\n" + "\n".join(lines) + "\n\nВыбрать: голос 3")
+    with data_lock:
+        data = load_json(CHAT_VOICES_FILE)
+        data[str(m.chat.id)] = number
+        save_json(CHAT_VOICES_FILE, data)
+    send_speech(m, "Ну чё, теперь я говорю вот так. <chuckle> Нравится?")
+
+
 def say(m, question):
     quoted = m.reply_to_message
     if question:
         text, _ = ask_gemini([{"role": "user", "parts": [{"text":
-            f"Ответь коротко, без разметки и смайликов: {question}"}]}], SYSTEM_PROMPT)
+            f"Ответь коротко, живой разговорной речью, без разметки и смайликов: {question}"}]}], SYSTEM_PROMPT)
     else:
         text = quoted and (quoted.text or quoted.caption)
     if not text:
         return bot.reply_to(m, "Нечего говорить. Напиши: скажи голосом [вопрос]")
     try:
-        audio = make_voice(re.sub(r"[*_`>~|]", "", text)[:600])
-        bot.send_voice(m.chat.id, audio, reply_to_message_id=m.message_id)
+        bot.send_chat_action(m.chat.id, "record_voice")
+        send_speech(m, re.sub(r"[*_`>~|]", "", text)[:600])
     except Exception as e:
         print(f"TTS ERROR: {e}", flush=True)
         bot.reply_to(m, "⚠️ Голос не получился.")
@@ -1385,6 +1457,8 @@ def extras(m, text, low):
         add_reminder(m, *remind.groups())
     elif voice:
         say(m, voice.group(1).strip())
+    elif low == "голоса" or re.fullmatch(r"голос\s+\d+", low):
+        choose_voice(m, low.split()[-1])
     elif low == "бонус":
         daily_bonus(m)
     elif group and re.fullmatch(r"(?:(?:бот|ишак)[\s,]+)?(?:что я пропустил\??|перескажи чат)", low):
