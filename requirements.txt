@@ -6,3 +6,4 @@ python-dotenv
 pyTelegramBotAPI
 requests
 Pillow
+gTTS
