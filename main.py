@@ -1328,9 +1328,35 @@ def antispam(m):
 
 
 # ---------- ОТВЕТ ГОЛОСОМ ----------
+VOICE = "ru-RU-DmitryNeural"  # женский: ru-RU-SvetlanaNeural
+VOICE_PITCH = "+0Hz"          # выше: "+30Hz", ниже (грубее): "-20Hz"
+VOICE_RATE = "+0%"            # быстрее: "+20%", медленнее: "-20%"
+
+
+def make_voice(text):
+    """Нейроголос edge-tts; если не вышло, обычный gTTS."""
+    try:
+        import asyncio
+        import edge_tts
+
+        async def run():
+            data = b""
+            async for chunk in edge_tts.Communicate(
+                    text, VOICE, pitch=VOICE_PITCH, rate=VOICE_RATE).stream():
+                if chunk["type"] == "audio":
+                    data += chunk["data"]
+            return data
+
+        return BytesIO(asyncio.run(run()))
+    except Exception as e:
+        print(f"edge-tts: {e}", flush=True)
+        if not gTTS:
+            raise
+        audio = BytesIO()
+        gTTS(text, lang="ru").write_to_fp(audio)
+        audio.seek(0)
+        return audio
 def say(m, question):
-    if not gTTS:
-        return bot.reply_to(m, "Голос не установлен: pip install gTTS")
     quoted = m.reply_to_message
     if question:
         text, _ = ask_gemini([{"role": "user", "parts": [{"text":
@@ -1340,9 +1366,7 @@ def say(m, question):
     if not text:
         return bot.reply_to(m, "Нечего говорить. Напиши: скажи голосом [вопрос]")
     try:
-        audio = BytesIO()
-        gTTS(re.sub(r"[*_`>~|]", "", text)[:600], lang="ru").write_to_fp(audio)
-        audio.seek(0)
+        audio = make_voice(re.sub(r"[*_`>~|]", "", text)[:600])
         bot.send_voice(m.chat.id, audio, reply_to_message_id=m.message_id)
     except Exception as e:
         print(f"TTS ERROR: {e}", flush=True)
