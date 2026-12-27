@@ -968,6 +968,52 @@ def greet(m):
     bot.reply_to(m, random.choice(CATS))
 
 
+# ---------- МЕНЮ КОМАНД ----------
+MENU = [  # команда, подпись в меню, во что превращается ({} — текст после команды)
+    ("voice", "🗣 Ответить голосом", "скажи голосом {}", "расскажи смешной анекдот"),
+    ("joke", "😂 Анекдот", "бот расскажи смешной анекдот {}", ""),
+    ("draw", "🎨 Нарисовать", "нарисуй {}", ""),
+    ("find", "🔎 Найти фото", "найди фото {}", "милый котик"),
+    ("voices", "🎙 Выбрать голос", "голоса", ""),
+    ("card", "✈️ Карточка самолёта", "ишак", ""),
+    ("collection", "🛩 Моя коллекция", "коллекция", ""),
+    ("bonus", "🎁 Ежедневный бонус", "бонус", ""),
+    ("balance", "🪙 Баланс", "баланс", ""),
+    ("top", "💰 Топ богачей", "топ богачей", ""),
+    ("stats", "📊 Статистика", "стата", ""),
+    ("summary", "📜 Что я пропустил", "что я пропустил", ""),
+    ("call", "📢 Позвать всех", "сбор", ""),
+    ("rules", "📏 Правила", "правила", ""),
+    ("forget", "🧹 Забыть диалог", "забыть", ""),
+    ("help", "❓ Все команды", "помощь", ""),
+]
+
+
+def from_command(text):
+    """'/voice привет' -> 'скажи голосом привет'. Чужие команды не трогает."""
+    match = re.match(r"^/(\w+)(?:@(\w+))?(?:\s+(.*))?$", text, re.DOTALL)
+    if not match:
+        return text
+    name, username, arg = match.group(1).lower(), match.group(2), (match.group(3) or "").strip()
+    if username and username.lower() != (bot_me().username or "").lower():
+        return text
+    if name in ("voice", "голос"):
+        if arg.isdigit():
+            return f"голос {arg}"
+        name = "voice"
+    for command, _, template, default in MENU:
+        if name == command:
+            return template.format(arg or default).strip()
+    return text
+
+
+def set_menu():
+    try:
+        bot.set_my_commands([types.BotCommand(c, title) for c, title, _, _ in MENU])
+    except Exception as e:
+        print(f"Меню не установлено: {e}", flush=True)
+
+
 # ---------- МАРШРУТИЗАЦИЯ ----------
 def route(m):
     # Свои же инлайн-сообщения пропускаем
@@ -978,6 +1024,8 @@ def route(m):
         return
     if m.photo:
         last_photos[m.chat.id] = m.photo[-1].file_id
+    if m.content_type == "text" and text.startswith("/"):
+        text = from_command(text)
     register_user(m.chat.id)
     group = is_group(m)
     low = text.lower()
@@ -1568,6 +1616,7 @@ telebot.apihelper.get_updates = get_updates_with_guest
 
 
 if __name__ == "__main__":
+    set_menu()
     threading.Thread(target=reminder_loop, daemon=True).start()
     print("✅ Ишак запущен", flush=True)
     bot.infinity_polling(
