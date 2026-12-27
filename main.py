@@ -20,6 +20,11 @@ try:
 except ImportError:
     PIL_AVAILABLE = False
 
+try:
+    from gtts import gTTS
+except ImportError:
+    gTTS = None
+
 
 # ---------- НАСТРОЙКИ ----------
 def load_env(path=".env"):
@@ -916,7 +921,16 @@ HELP = """Команды Ишака:
 мут [время] / размут
 варн / снять варн
 ранг 1-4
-сбросить стат"""
+сбросить стат
+
+Ещё:
+⏰ напомни через 10 мин [что]
+📜 что я пропустил
+⚔️ дуэль 50 (ответом) / принять
+🤝 обмен [мой] на [твой] (ответом)
+🎁 бонус; топ богачей
+📏 правила / +правила [текст]
+🗣 скажи голосом [вопрос] / озвучь (ответом)"""
 
 
 # ---------- ПРИВЕТСТВИЯ ----------
@@ -972,7 +986,12 @@ def route(m):
         if low not in ("забыть", "бот забудь"):
             add_log(m.chat.id, m.from_user.first_name, ("[фото] " if m.photo else "[голосовое] " if m.voice else "") + text)
 
+    if group and antispam(m):
+        return
+
     if m.content_type == "text":
+        if extras(m, text, low):
+            return
         command = low.split("@")[0]
         if command in ("/start", "/help", "помощь", "команды", "список команд"):
             return bot.reply_to(m, HELP)
@@ -1060,6 +1079,8 @@ def on_message(m):
 def members_changed(m):
     for user in m.new_chat_members or []:
         remember(m.chat.id, user)
+        if not user.is_bot:
+            welcome(m.chat.id, user)
     if m.left_chat_member:
         remember(m.chat.id, m.left_chat_member, present=False)
 
@@ -1109,6 +1130,269 @@ def inline_chosen(r):
 @bot.callback_query_handler(func=lambda c: c.data == "wait")
 def wait_button(c):
     bot.answer_callback_query(c.id, "Да думаю я, отстань")
+
+
+# ---------- НАПОМИНАНИЯ ----------
+REMINDERS_FILE = "reminders.json"
+RULES_FILE = "rules.json"
+REMIND_RE = re.compile(
+    r"^(?:(?:бот|ишак|эй)\b[\s,:!]*)?напомни(?:\s+мне)?\s+через\s+(\d+)\s*"
+    r"(сек\w*|мин\w*|час\w*|дн\w*|день|с|м|ч|д)\s+(.+)$", re.I | re.DOTALL)
+
+
+def add_reminder(m, amount, unit, what):
+    seconds = int(amount) * {"с": 1, "м": 60, "ч": 3600, "д": 86400}[unit[0].lower()]
+    if not 1 <= seconds <= 30 * 86400:
+        return bot.reply_to(m, "Напоминаю максимум на 30 дней вперёд.")
+    with data_lock:
+        data = load_json(REMINDERS_FILE)
+        items = data.get("items", [])
+        if sum(i["user"] == m.from_user.id for i in items) >= 10:
+            return bot.reply_to(m, "У тебя уже 10 напоминаний, хватит.")
+        items.append({"at": time.time() + seconds, "chat": m.chat.id, "user": m.from_user.id,
+                      "who": mention(m.from_user), "text": what[:500]})
+        save_json(REMINDERS_FILE, {"items": items})
+    bot.reply_to(m, "⏰ Запомнил. Напомню, склеротик.")
+
+
+def reminder_loop():
+    while True:
+        time.sleep(5)
+        try:
+            with data_lock:
+                items = load_json(REMINDERS_FILE).get("items", [])
+                due = [i for i in items if i["at"] <= time.time()]
+                if due:
+                    save_json(REMINDERS_FILE, {"items": [i for i in items if i not in due]})
+            for i in due:
+                try:
+                    bot.send_message(i["chat"], f"⏰ {i['who']}, напоминаю: {html.escape(i['text'])}",
+                                     parse_mode="HTML")
+                except Exception as e:
+                    print(f"Напоминание не отправлено: {e}", flush=True)
+        except Exception as e:
+            print(f"REMINDER ERROR: {e}", flush=True)
+
+
+# ---------- ПЕРЕСКАЗ ----------
+last_summary = {}
+
+
+def summary(m):
+    if time.time() - last_summary.get(m.chat.id, 0) < 60:
+        return bot.reply_to(m, "Только что пересказывал. Листай вверх.")
+    last_summary[m.chat.id] = time.time()
+    log = load_json(LOG_FILE).get(str(m.chat.id), [])[-150:]
+    status = Status(m, "📜 Читаю вашу болтовню")
+    prompt = "Кратко перескажи по пунктам, о чём говорили в чате:\n" + "\n".join(log)
+    reply, _ = ask_gemini([{"role": "user", "parts": [{"text": prompt}]}], SYSTEM_PROMPT)
+    if not reply:
+        reply, _ = ask_openrouter([], prompt)
+    status.finish(reply or "⚠️ ИИ сейчас недоступен.")
+
+
+# ---------- БОНУС И ТОП ----------
+def daily_bonus(m):
+    today = datetime.now().strftime("%Y-%m-%d")
+    with data_lock:
+        eco = load_json(ECONOMY_FILE)
+        wallet = eco.setdefault(str(m.from_user.id), {"coins": START_COINS, "last_card_date": ""})
+        if wallet.get("bonus_date") == today:
+            return bot.reply_to(m, "Бонус уже забрал. Завтра приходи.")
+        amount = random.randint(30, 100)
+        wallet["bonus_date"] = today
+        wallet["coins"] += amount
+        save_json(ECONOMY_FILE, eco)
+    bot.reply_to(m, f"🎁 +{amount} 🪙. Баланс: {wallet['coins']}")
+
+
+def rich_top(m):
+    eco = load_json(ECONOMY_FILE)
+    ids = load_json(STATS_FILE).get(str(m.chat.id), {})
+    known = load_json(MEMBERS_FILE).get(str(m.chat.id), {})
+    rows = sorted(((eco.get(u, {}).get("coins", START_COINS), u) for u in ids), reverse=True)[:10]
+    lines = [f"{n}. {known.get(u, {}).get('name', 'участник')}: {c} 🪙"
+             for n, (c, u) in enumerate(rows, 1)]
+    bot.reply_to(m, "💰 Топ богачей:\n" + "\n".join(lines))
+
+
+# ---------- ДУЭЛИ И ОБМЕН ----------
+pending = {}  # (чат, кому предложили) -> предложение
+POWER = {"Обычная": 10, "Редкая": 20, "Мифическая": 35, "Легендарная": 55, "Ультра": 80}
+
+
+def best_card(user_id):
+    cards = load_json(CARDS_FILE).get(str(user_id), [])
+    scored = [(POWER[r], name) for name in cards for r, names in PLANES.items() if name in names]
+    return max(scored) if scored else None
+
+
+def find_card(user_id, query):
+    cards = load_json(CARDS_FILE).get(str(user_id), [])
+    found = {c for c in cards if query.strip().lower() in c.lower()}
+    return found.pop() if len(found) == 1 else None
+
+
+def offer(m, data, text):
+    target = m.reply_to_message.from_user if m.reply_to_message else None
+    if not target or target.is_bot or target.id == m.from_user.id:
+        return bot.reply_to(m, "Ответь этой командой на сообщение другого человека.")
+    pending[(m.chat.id, target.id)] = {**data, "from": m.from_user, "until": time.time() + 120}
+    bot.reply_to(m, f"{mention(target)}, {text} Напиши «принять» за 2 минуты.", parse_mode="HTML")
+
+
+def accept(m):
+    deal = pending.pop((m.chat.id, m.from_user.id), None)
+    if not deal or time.time() > deal["until"]:
+        return False
+    a, b = deal["from"], m.from_user
+    with data_lock:
+        if deal["type"] == "duel":
+            stake = deal["stake"]
+            ca, cb = best_card(a.id), best_card(b.id)
+            if not ca or not cb:
+                bot.reply_to(m, "У кого-то нет самолётов. Дуэль отменена.")
+            elif min(change_coins(a.id, 0), change_coins(b.id, 0)) < stake:
+                bot.reply_to(m, "У кого-то не хватает монет.")
+            else:
+                score_a = ca[0] + random.randint(0, 60)
+                score_b = cb[0] + random.randint(0, 60)
+                if score_a == score_b:
+                    bot.reply_to(m, "⚔️ Ничья. Оба молодцы, оба слабаки.")
+                else:
+                    win, lose = (a, b) if score_a > score_b else (b, a)
+                    change_coins(win.id, stake)
+                    change_coins(lose.id, -stake)
+                    bot.reply_to(m, f"⚔️ {ca[1]} против {cb[1]}\n🏆 {display_name(win)} "
+                                    f"забирает {stake} 🪙")
+        else:
+            cards = load_json(CARDS_FILE)
+            mine = cards.get(str(a.id), [])
+            theirs = cards.get(str(b.id), [])
+            if deal["give"] not in mine or deal["want"] not in theirs:
+                bot.reply_to(m, "Карточки уже нет. Обмен отменён.")
+            else:
+                mine.remove(deal["give"])
+                theirs.remove(deal["want"])
+                mine.append(deal["want"])
+                theirs.append(deal["give"])
+                save_json(CARDS_FILE, cards)
+                bot.reply_to(m, "🤝 Обменялись.")
+    return True
+
+
+# ---------- ПРАВИЛА, НОВИЧКИ, АНТИСПАМ ----------
+joined = {}   # (чат, юзер) -> когда вошёл
+flood = {}    # (чат, юзер) -> время последних сообщений
+LINK_RE = re.compile(r"https?://|t\.me/|www\.", re.I)
+
+
+def welcome(chat_id, user):
+    joined[(chat_id, user.id)] = time.time()
+    rules = load_json(RULES_FILE).get(str(chat_id), "не спамь и не беси админов.")
+    ids = load_json(STICKERS_FILE).get("ids")
+    try:
+        if ids:
+            bot.send_sticker(chat_id, random.choice(ids))
+        bot.send_message(chat_id, f"Привет, {mention(user)}! 😺\nПравила: {html.escape(rules)}",
+                         parse_mode="HTML")
+    except Exception as e:
+        print(f"Приветствие: {e}", flush=True)
+
+
+def antispam(m):
+    """True, если сообщение оказалось спамом."""
+    key = (m.chat.id, m.from_user.id)
+    now = time.time()
+    recent = [t for t in flood.get(key, []) if now - t < 8]
+    if not m.media_group_id:
+        recent.append(now)
+    flood[key] = recent
+    link = LINK_RE.search(m.text or m.caption or "") and now - joined.get(key, 0) < 86400
+    if len(recent) <= 6 and not link:
+        return False
+    if get_rank(m.chat.id, m.from_user) >= 2:
+        return False
+    try:
+        if link:
+            bot.delete_message(m.chat.id, m.message_id)
+            bot.send_message(m.chat.id, "🔗 Новичкам ссылки нельзя в первые сутки.")
+        else:
+            flood[key] = []
+            bot.restrict_chat_member(m.chat.id, m.from_user.id, until_date=int(now) + 300,
+                                     can_send_messages=False)
+            bot.send_message(m.chat.id, f"🔇 {display_name(m.from_user)} флудит. Мут на 5 минут.")
+    except Exception as e:
+        print(f"Антиспам (нужны права админа): {e}", flush=True)
+    return True
+
+
+# ---------- ОТВЕТ ГОЛОСОМ ----------
+def say(m, question):
+    if not gTTS:
+        return bot.reply_to(m, "Голос не установлен: pip install gTTS")
+    quoted = m.reply_to_message
+    if question:
+        text, _ = ask_gemini([{"role": "user", "parts": [{"text":
+            f"Ответь коротко, без разметки и смайликов: {question}"}]}], SYSTEM_PROMPT)
+    else:
+        text = quoted and (quoted.text or quoted.caption)
+    if not text:
+        return bot.reply_to(m, "Нечего говорить. Напиши: скажи голосом [вопрос]")
+    try:
+        audio = BytesIO()
+        gTTS(re.sub(r"[*_`>~|]", "", text)[:600], lang="ru").write_to_fp(audio)
+        audio.seek(0)
+        bot.send_voice(m.chat.id, audio, reply_to_message_id=m.message_id)
+    except Exception as e:
+        print(f"TTS ERROR: {e}", flush=True)
+        bot.reply_to(m, "⚠️ Голос не получился.")
+
+
+def extras(m, text, low):
+    """Новые команды. True, если команда обработана."""
+    group = is_group(m)
+    remind = REMIND_RE.match(text)
+    voice = re.match(r"^(?:(?:бот|ишак|эй)\b[\s,:!]*)?(?:скажи голосом|озвучь)\b[\s,:]*(.*)$",
+                     text, re.I | re.DOTALL)
+    duel = re.fullmatch(r"дуэль\s+(\d{1,4})", low)
+    swap = re.fullmatch(r"обмен\s+(.+?)\s+на\s+(.+)", low)
+    if remind:
+        add_reminder(m, *remind.groups())
+    elif voice:
+        say(m, voice.group(1).strip())
+    elif low == "бонус":
+        daily_bonus(m)
+    elif group and re.fullmatch(r"(?:(?:бот|ишак)[\s,]+)?(?:что я пропустил\??|перескажи чат)", low):
+        summary(m)
+    elif group and low == "топ богачей":
+        rich_top(m)
+    elif group and duel and int(duel[1]) > 0:
+        offer(m, {"type": "duel", "stake": int(duel[1])}, f"вызов на дуэль, ставка {duel[1]} 🪙.")
+    elif group and swap:
+        other = m.reply_to_message.from_user.id if m.reply_to_message else 0
+        give, want = find_card(m.from_user.id, swap[1]), find_card(other, swap[2])
+        if give and want:
+            offer(m, {"type": "swap", "give": give, "want": want},
+                  f"меняю {html.escape(give)} на твой {html.escape(want)}.")
+        else:
+            bot.reply_to(m, "Не нашёл такие карточки. Ответь на сообщение и уточни названия.")
+    elif group and low == "принять":
+        return accept(m)
+    elif group and low == "правила":
+        bot.reply_to(m, load_json(RULES_FILE).get(str(m.chat.id), "Правила не заданы."))
+    elif group and low.startswith("+правила "):
+        if get_rank(m.chat.id, m.from_user) < 4:
+            bot.reply_to(m, "⚠️ Нужен ранг 4 или выше.")
+        else:
+            with data_lock:
+                rules = load_json(RULES_FILE)
+                rules[str(m.chat.id)] = text[9:].strip()[:1500]
+                save_json(RULES_FILE, rules)
+            bot.reply_to(m, "✅ Правила сохранены.")
+    else:
+        return False
+    return True
 
 
 # ---------- ГОСТЕВОЙ РЕЖИМ (вызов в чужих чатах с ответом на сообщение) ----------
@@ -1186,6 +1470,7 @@ telebot.apihelper.get_updates = get_updates_with_guest
 
 
 if __name__ == "__main__":
+    threading.Thread(target=reminder_loop, daemon=True).start()
     print("✅ Ишак запущен", flush=True)
     bot.infinity_polling(
         timeout=30, long_polling_timeout=30, skip_pending=True,
